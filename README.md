@@ -175,3 +175,16 @@ python test_cbehav_augmentation.py       # C-BEHAV vs C2-aware augmentation
 python test_ccert_augmentation.py        # C-CERT vs certificate padding
 cd ..
 ```
+
+---
+## Acknowledgements
+
+If you are using ARTS's code for scientific research, please cite the related paper in your manuscript as follows:
+
+E. Ziviani, S. Manfredi, R. Germenia e R. Doriguzzi-Corin, "Beyond the Handshake: C2 Detection in TLS 1.3," Center for Cybersecurity, Fondazione Bruno Kessler, Italy, 2026.
+
+This work has been partially supported by the European Union's Horizon Europe Programme under grant agreement No 101070473 (project FLUIDOS).
+
+## License
+
+The code is released under the Apache License, Version 2.0.
