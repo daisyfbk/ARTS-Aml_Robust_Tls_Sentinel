@@ -1,0 +1,23 @@
+# Ignore all the log files
+*.log
+
+# Ignore all the trained models
+*Model*
+
+# Ignore all the temp files
+*_temp*
+
+# Post train analysis
+*PostTrainAnalysis*
+
+# Sensitivity Analysis
+ARTS/Sensitivity/Graphs/ConfusionMatrices
+ARTS/Sensitivity/Graphs/Distributions
+
+# BaselineEffectivenessCheck: ARTS artifacts kept locally, excluded from the repo
+BaselineEffectivenessCheck/ARTS_train.py
+BaselineEffectivenessCheck/test_arts_augmentation_behav.py
+BaselineEffectivenessCheck/test_arts_augmentation_cert.py
+BaselineEffectivenessCheck/Graphs/Graph_ARTS_Behav/
+BaselineEffectivenessCheck/Graphs/Graph_ARTS_Cert/
+BaselineEffectivenessCheck/TrainedModels/ARTS/

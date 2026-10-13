@@ -1,0 +1,78 @@
+CipherSpectrum Dataset — License and Attribution
+==================================================
+
+This directory (`Data/cipherspectrum/`) contains a derived/processed portion
+of the CipherSpectrum dataset. This derived data is redistributed here under
+the same license terms as the original dataset.
+
+Original dataset
+-----------------
+Name:    CipherSpectrum — TLS 1.3 Encrypted Network Traffic Dataset
+Source:  https://cgi.cse.unsw.edu.au/~cspectrum/
+Authors: N. Wickramasinghe, A. Shaghaghi, G. Tsudik, and S. Jha
+
+Required citation
+------------------
+Any use of this data, in whole or in derived form, must cite the original
+publication:
+
+  N. Wickramasinghe, A. Shaghaghi, G. Tsudik, and S. Jha,
+  "SoK: Decoding the Enigma of Encrypted Network Traffic Classifiers,"
+  in 2025 IEEE Symposium on Security and Privacy (S&P),
+  pp. 1825-1843, May 2025, doi: 10.1109/SP61157.2025.00165.
+
+BibTeX:
+
+  @inproceedings{wickramasinghe2025cipherspectrum,
+    title     = {SoK: Decoding the Enigma of Encrypted Network Traffic Classifiers},
+    author    = {Wickramasinghe, Nimesha and Shaghaghi, Arash and Tsudik, Gene and Jha, Sanjay},
+    booktitle = {2025 IEEE Symposium on Security and Privacy (S\&P)},
+    pages     = {1825--1843},
+    year      = {2025},
+    doi       = {10.1109/SP61157.2025.00165}
+  }
+
+License terms
+-------------
+The CipherSpectrum dataset is licensed under the Creative Commons
+Attribution-NonCommercial 4.0 International License (CC BY-NC 4.0).
+
+Full legal text: https://creativecommons.org/licenses/by-nc/4.0/legalcode
+Human-readable summary: https://creativecommons.org/licenses/by-nc/4.0/
+
+Under this license, and as stated by the original authors, free use of the
+CipherSpectrum dataset is granted in perpetuity for academic and
+non-commercial research purposes. You are free to:
+
+  - Share   — copy and redistribute the material in any medium or format
+  - Adapt   — remix, transform, and build upon the material
+
+under the following terms:
+
+  - Attribution   — You must give appropriate credit to the original
+                     authors (see citation above), provide a link to this
+                     license, and indicate if changes were made. You may
+                     do so in any reasonable manner, but not in any way
+                     that suggests the licensor endorses you or your use.
+
+  - NonCommercial — You may not use the material for commercial purposes.
+                     Commercial use requires prior permission from the
+                     original authors.
+
+No additional restrictions — You may not apply legal terms or technological
+measures that legally restrict others from doing anything the license
+permits.
+
+Scope of this derived data
+---------------------------
+The files in this directory (`aes-128-gcm_flows.pkl`, `aes-256-gcm_flows.pkl`,
+`chacha20-poly1305_flows.pkl`) are NOT the original CipherSpectrum dataset.
+They are a processed subset, re-encoded into a per-flow packet-sequence
+format (length, direction, inter-arrival time) for use in this project's
+TLS 1.3 traffic classification experiments. This derived data remains
+subject to the CC BY-NC 4.0 terms above: any further redistribution must
+retain this notice, the required citation, and must not be used for
+commercial purposes without the original authors' permission.
+
+This notice must be retained alongside any copy or redistribution of the
+data contained in this directory.

@@ -1,0 +1,27 @@
+# Core dependencies for data processing and analysis
+numpy
+pandas
+
+# Network traffic analysis
+scapy
+pyshark
+
+# Deep learning and machine learning
+torch
+torchvision
+gensim
+scikit-learn
+scipy
+
+# Visualization and plotting
+matplotlib
+plotly
+kaleido
+
+# Optional dependencies for enhanced functionality
+tqdm
+Pillow
+optuna
+
+# For more advanced machine learning tasks
+seaborn
