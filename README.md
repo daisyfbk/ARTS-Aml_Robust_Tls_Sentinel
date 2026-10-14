@@ -181,9 +181,9 @@ cd ..
 
 If you are using ARTS's code for scientific research, please cite the related paper in your manuscript as follows:
 
-E. Ziviani, S. Manfredi, R. Germenia e R. Doriguzzi-Corin, "Beyond the Handshake: C2 Detection in TLS 1.3," Center for Cybersecurity, Fondazione Bruno Kessler, Italy, 2026.
+E. Ziviani, S. Manfredi, R. Germenia e R. Doriguzzi-Corin, "Beyond the Handshake: C2 Detection in TLS 1.3,", 2026.
 
-This work has been partially supported by the European Union's Horizon Europe Programme under grant agreement No 101070473 (project FLUIDOS).
+This work was supported by Ministero delle Imprese e del Made in Italy (IPCEI Cloud DM 27 giugno 2022 - IPCEI-CL-0000007) and European Union (Next Generation EU).
 
 ## License
 
