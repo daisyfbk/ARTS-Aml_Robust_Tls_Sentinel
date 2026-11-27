@@ -1,23 +1,39 @@
-# Ignore all the log files
+# gitignore of the ARTS repository
+
+# Any computed log
 *.log
 
-# Ignore all the trained models
+# Ablation study
+ARTS/AblationStudy/Outputs/
+
+# ARTS trained model and training graphs
+ARTS/TrainedModel_zerolabel_mix0.5_ms7_scgmm2_mean
+ARTS/TrainingGraphs_zerolabel_mix0.5_ms7_scgmm2_mean
+
+# Decision analysis
+ARTS/NewDecisionAnalysis/Cache/
+ARTS/NewDecisionAnalysis/Results/
+
+# Temperature Analysis
+ARTS/NewTemperatureAnalysis/TrainedModel_*/
+ARTS/NewTemperatureAnalysis/Results/
+
+# Sensitivity analysis
+ARTS/Sensitivity/Graphs/ConfusionMatrices/
+ARTS/Sensitivity/Graphs/Distributions/
+
+# Baselines comparison
+BaselinesEffectivenessCheck/Lucid
+
+# Datasets
+Dataset/Datasets/
+
+# Paper
+Paper/
+
 *Model*
-
-# Ignore all the temp files
 *_temp*
-
-# Post train analysis
 *PostTrainAnalysis*
 
-# Sensitivity Analysis
-ARTS/Sensitivity/Graphs/ConfusionMatrices
-ARTS/Sensitivity/Graphs/Distributions
-
-# BaselineEffectivenessCheck: ARTS artifacts kept locally, excluded from the repo
-BaselineEffectivenessCheck/ARTS_train.py
-BaselineEffectivenessCheck/test_arts_augmentation_behav.py
-BaselineEffectivenessCheck/test_arts_augmentation_cert.py
-BaselineEffectivenessCheck/Graphs/Graph_ARTS_Behav/
-BaselineEffectivenessCheck/Graphs/Graph_ARTS_Cert/
-BaselineEffectivenessCheck/TrainedModels/ARTS/
+# Real dataset's data
+Dataset/Data/realDataset/

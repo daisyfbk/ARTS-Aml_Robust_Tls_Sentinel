@@ -25,3 +25,7 @@ optuna
 
 # For more advanced machine learning tasks
 seaborn
+
+# For the baseline check (C-BEHVA)
+jupyter
+multiprocess

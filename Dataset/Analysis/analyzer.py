@@ -1,5 +1,8 @@
 import os
 import pickle
+import matplotlib
+
+matplotlib.use('Agg')  # Backend non interattivo
 import matplotlib.pyplot as plt
 
 def analyze_pkl_file(file_path):
@@ -131,7 +134,11 @@ def plot_global_chart(stats):
     plt.subplots_adjust(bottom=0.25)
     
     # Show the chart
-    plt.show()
+    output_path = os.path.join(os.path.dirname(__file__), "global_distribution.png")
+    plt.savefig(output_path, dpi=300, bbox_inches="tight")
+    plt.close()
+
+    print(f"Chart saved to: {output_path}")
 
 def map_dataset(base_folder):
     """

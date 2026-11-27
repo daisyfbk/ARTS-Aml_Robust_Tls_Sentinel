@@ -1,109 +1,106 @@
-# Setup phase
+# Setup: configuration, data and splits
 
-The setup phase includes the libraries imports, the configuration of constants and hyperparameters, the logging setup, the data loading and the splitting of the dataset into disjoint pools.
-All these phases are described in the following sections, with the corresponding code lines for reference.
+This page describes the module-level setup executed when `ARTS/ARTS.py` is imported/run, before the `if __name__ == "__main__":` block that drives the pipeline stages.
 
-## 1. Imports (Lines 8-35)
+## 1. Imports and headless logging
 
-Are imported the following libraries:
-- `numpy/torch` (numeric)
-- `multiprocessing` + `ThreadPoolExecutor` (parallelism CPU/GPU)
-- `sklearn` (metrics)
-- `pickle` (dataset)
-- `matplotlib/seaborn` (graphs)
-    - `matplotlib` is setted with the specification `.use("Agg")` that is useful to execute the script without a display (`nohup`)
+Libraries: `numpy`, `torch` (`nn`, `functional`, `optim`, `DataLoader`, `TensorDataset`), `sklearn` metrics and `GaussianMixture`, `pickle`, `multiprocessing`, `matplotlib` (with `matplotlib.use("Agg")`) and `seaborn`.
 
-## 2. Constants & Hyperparameters (Lines 41-81)
+`_configure_reliable_file_logging_output()` is called at module level and configures logging for `nohup`:
 
-There are 3 groups of constants and hyperparameters:
+- stdout/stderr reconfigured with `line_buffering=True`, `write_through=True`;
+- `builtins.print` overridden to add `[YYYY-MM-DD HH:MM:SS]` and force `flush=True`;
+- `faulthandler.enable(all_threads=True)`;
+- `sys.excepthook` and `threading.excepthook` log unhandled exceptions.
 
-**Pipeline hyperparameters**
-- `K` = 20 $\rightarrow$ Number of packets per flow
-- `N_SHOT` = 25 $\rightarrow$ Number of malicious samples per class in the few-shot
-- `BENIGN_MALICIOUS_RATIO` = 4 $\rightarrow$ Ratio of benign to malicious samples in the pre-training setted to 4:1
-- `N_REPETITIONS` = 100 $\rightarrow$ Number of repetitions of the few-shot fine-tuning (see paper section VI-C)
-- `FEWSHOT_SUPPORT_BENIGN_TARGET` = 200 $\rightarrow$ Number of benign samples in the support set (asymmetric)
-- `BENIGN_TEST_POOL_SIZE` = 10000 $\rightarrow$ Number of benign samples reserved for the test set
-- `PRETRAIN_EPOCH_MALICIOUS_TARGET` = 2500 $\rightarrow$ Number of malicious samples in each per-epoch pre-training block
-- `PRETRAIN_EPOCH_BENIGN_TARGET` = 10000 $\rightarrow$ Number of benign samples in each per-epoch pre-training block (`BENIGN_MALICIOUS_RATIO × PRETRAIN_EPOCH_MALICIOUS_TARGET`, fixed 4:1 ratio)
-- `FEWSHOT_BENIGN_POOL` / `FEWSHOT_MALICIOUS_POOL` = 2000 $\rightarrow$ Size of the few-shot pool
-- `TEST_MALICIOUS_TARGET` = 2000 $\rightarrow$ Number of malicious flows reserved for the never-seen test pool
-- `TEMPERATURE` = 0.55 $\rightarrow$ Temperature parameter $\tau$ of the NT-Xent loss
+## 2. Constants and environment overrides
 
-**Execution parameters**
-- `MAX_CPU_WORKERS` = number of CPU cores $\rightarrow$ Maximum number of workers for the CPU parallelism
-- `CHECKPOINT_EVERY_EPOCHS` = 1 $\rightarrow$ Save a checkpoint of the model every epoch
+### Run configuration
 
-**Aliases of augmentation and architecture**
-- `IDP_Q` = 0.3 $\rightarrow$ Probability of applying the IDP augmentation
-- `INP_P` = 0.5 $\rightarrow$ Probability of applying the INP augmentation
-- `IBP_PB` = 0.3 $\rightarrow$ Probability of applying the IBP augmentation
-- `APR_FACTOR_MIN` = 0.5 $\rightarrow$ Minimum factor of the APR augmentation
-- `APR_FACTOR_MAX` = 1.5 $\rightarrow Maximum factor of the APR augmentation
-- `HANDSHAKE_LIMIT` = 8 $\rightarrow$ Maximum number of packets to consider in the handshake profile augmentation
+| Constant | Default | Env override | Meaning |
+|---|---|---|---|
+| `K` | 20 | - | packets per flow |
+| `MALICIOUS_MIX_FRACTION` | 0.5 | `ARTS_MALICIOUS_MIX_FRACTION` | fraction of remaining malicious flows mixed into training - must be in `(0, 1]` |
+| `MIX_SEED` | 7 | `ARTS_MIX_SEED` | local seed for drawing the mixed subset and per-batch augmentation intensities |
+| `EPOCH_TOTAL_FLOWS` | 12500 | - | flows sampled per pre-training epoch |
+| `PRETRAIN_BATCH_SIZE` | 256 | - | 48 batches - 12288 flows used (`drop_last`) |
+| `PRETRAIN_MAX_EPOCHS` | 150 | `ARTS_PRETRAIN_EPOCHS` | maximum contrastive epochs |
+| `SCORING_METHOD` | `gmm2_mean` | - | label-free scoring heuristic |
+| `TARGET_FPR` | 0.01 | `ARTS_TARGET_FPR` | quantile level for threshold calibration |
+| `CALIBRATION_MODE` | `benign_region_quantile` | - | label-free calibration mode (99th percentile of benign-component scores) |
+| `DONOR_REFINEMENT_FROM_CLUSTER` | `False` | `ARTS_DONOR_REFINEMENT_FROM_CLUSTER=1` | optionally rebuild Phase 4 donors from the discovered benign region |
+| `BENIGN_TEST_POOL_SIZE` | 10000 | - | never-seen benign test flows |
+| `TEST_MALICIOUS_TARGET` | 2000 | - | never-seen malicious test flows |
+| `VAL_BENIGN_POOL_SIZE` | 10000 | - | benign validation flows |
+| `VAL_MALICIOUS_TARGET` | 2000 | - | malicious validation flows |
 
-For the model specifications:
-- `EMBED_DIM` = 100 $\rightarrow$ Embedding dimension of the Transformer
-- `NUM_HEADS` = 10 $\rightarrow$ Number of attention heads in the Transformer
-- `NUM_LAYERS` = 4 $\rightarrow$ Number of layers in the Transformer
-- `ENCODER_DIM` = 512 $\rightarrow$ Dimension of the encoder output
-- `PROJECTION_DIM` = 128 $\rightarrow$ Dimension of the projection head output
-- `CLASSIFIER_HIDDEN_DIM` = 128 $\rightarrow$ Dimension of the hidden layer
+### Augmentation and obfuscation
 
-## 3. Logging configuration (Lines 87-131)
-The script is tought to be executed with `nohup` and without a display, so it requires a specific logging configuration. The following logging features are setted:
-1. Reconfigure of stdout/stderr with `line_buffering=True`, `write_through=True`: Assurance that every print is written immediately to the file
-2. Override of `builtins.print`: Adds a timestamp `[YYYY-MM-DD HH:MM:SS]` to every output and forces `flush=True`. This explains why all the logs of the script have the temporal prefix.
-3. `faulthandler.enable(all_threads=True)`: If there is a low-level crash (e.g., segfault in Cython/CUDA), it prints the stack trace to stderr.
-4. `sys.excepthook` and `threading.excepthook`: Intercept unhandled exceptions in the main thread and in other threads, logging them with `[UNHANDLED EXCEPTION]` / `[THREAD EXCEPTION]`.
+| Constant | Value |
+|---|---|
+| `IDP_Q` | 0.45 |
+| `INP_P` | 0.75 |
+| `IBP_PB` | 0.45 |
+| `APR_FACTOR_MIN` / `APR_FACTOR_MAX` | 0.05 / 12.0 |
+| `AUG_PROB_MIN` / `AUG_PROB_MAX` | 0.75 / 1.0 (`ARTS_AUG_PROB_MIN`, `ARTS_AUG_PROB_MAX`) |
+| `HANDSHAKE_LIMIT` | 8 |
+| `ENABLE_PLOTS` | `True` |
 
-## 4. Data loading (Lines 150-204)
+TLS 1.3 record-size constants used by the protocol-aware obfuscations: `TLS13_MIN_ENC_LEN=17`, `TLS13_MIN_HS_ENC_LEN=18`, `TLS13_MAX_ENC_LEN=16401`, `TLS13_OVERHEAD=17`, `TLS13_CLOSE_NOTIFY=19`, `TLS13_CCS_LEN=1`, plus `BENIGN_SIZE_BUCKETS = [64, 128, 256, 512, 1024, 1380, 1460, 2048, 4096, 8192]`.
 
-**Benign flows** are obtained from 6 sources:
-- CipherSpectrum: A dataset that contains TLS flows generated by different cipher suites. The dataset is split into 3 parts, each containing flows generated with a specific cipher suite (AES-128, AES-256, ChaCha20)
-- DoH benign: A dataset that contains DNS over HTTPS flows generated by different browsers and resolvers
-- Real: A dataset that contains real TLS flows captured from a network
-- Tranco: A dataset that contains TLS flows generated by visiting the top 1 million websites according to the Tranco list
+### Architecture constants
 
-All these sources are stored and available in the `Dataset/data/` folder as `.pkl` files, and they are loaded and concatenated into a single list of benign flows called `all_benign_flows`.
-If the `.pkl` file is a dict, it is extracted the key `benign_flows` (For Real dataset is used `all_flows` instead) and all the flows are concatenated into `all_benign_flows`.
+`BEHAVIOUR_EMBED_DIM=100`, `DYNAMIC_BEHAVIOUR_NUM_HEADS=10`, `DYNAMIC_BEHAVIOUR_NUM_LAYERS=4`, `DYNAMIC_BEHAVIOUR_DROPOUT=0.1`, `ENCODER_FEATURE_DIM=512`, `PROJECTION_DIM=128`, `PROJECTION_HIDDEN=256`.
 
-**Malicious flows** are obtained from 2 sources:
-- DoH malicious: A dataset that contains DNS over HTTPS flows (DoH is a single dataset that contains both benign and malicious flows)
-- MetaSploit: A dataset that contains TLS flows generated by the Metasploit framework
+## 3. Run tag and output directories
 
-As before, these sources are stored and available in the `Dataset/data/` folder as `.pkl` files, and they are loaded and concatenated into a single list of malicious flows called `all_malicious_flows`.
-DoH uses the key `malicious_flows` to extract the flows, while MetaSploit uses `all_flows`.
+```python
+RUN_TAG = (
+    f"zerolabel_mix{MALICIOUS_MIX_FRACTION}"
+    f"_ms{MIX_SEED}"
+    f"_sc{SCORING_METHOD}"
+)
+```
 
-## 5. Data splitting (Lines 207–372)
+With defaults: `zerolabel_mix0.5_ms7_scgmm2_mean`. The tag is appended to every output directory so that different configurations never overwrite each other:
 
-For reproducibility, it is setted a random seed of 42 on random, numpy and torch. The objective is to create disjoint pools for each phase to avoid data leakage.
+- `TrainedModel_<RUN_TAG>/` (`model_dir`, relative to the working directory)
+- `Data_<RUN_TAG>/` (`data_dir`, under the script directory)
+- `TrainingGraphs_<RUN_TAG>/` (`GRAPHS_DIR`, suffixed at module level)
 
-### Splitting procedure
+At the start of `__main__`, `ARTS_PRETRAIN_CHECKPOINT` is set to `TrainedModel_<RUN_TAG>/checkpoints/pretraining_latest.pt`, giving each run its own resume state.
 
-**1. Benign splitting (Lines 222–229)**
-All the benign flows are shuffled, then the first 10k flows are reserved for a test set to be sure that these flows are never seen by the model during training. The remaining flows are used for training.
+## 4. Data loading
 
-**2. Background traffic (Line 234)**
-To the variable `background_traffic` are assigned all the benign flows used for training. This allows the computation of the normalization statistics (mean and std).
-It is used only benign traffic since in our opinion it better represents the real-world traffic.
+**Benign flows** are loaded at module level from six `.pkl` files under `Dataset/Data/`:
 
-**3. Never-seen malicious test pool (Lines 258–284)**
-Before any training allocation, a dedicated never-seen test pool of `TEST_MALICIOUS_TARGET` = 2000 malicious flows is reserved using a local `random.Random(0)` generator (the global random state used by the following phases is left untouched):
-- The target is split per source (`per_source = TEST_MALICIOUS_TARGET // n_sources`) and each source is sampled with `min(target_per_source, available_flows)`
-- If a source has fewer flows than its share, the remaining ones are taken from the other source (`TEST_MALICIOUS_TARGET - doh_sample`)
-- The reserved flows are removed from `remaining_malicious_by_source`, so they are excluded from both few-shot and pre-training (this pool is only used to evaluate the model)
+- CipherSpectrum: `aes-128-gcm`, `aes-256-gcm`, `chacha20-poly1305` flows;
+- DoH benign, Real, Tranco.
 
-**4. Few-shot malicious sampling (Lines 291–322)**
-`FEWSHOT_MALICIOUS_POOL` = 2000 malicious flows are sampled from the DoH/MetaSploit flows left after the test reservation, with per-source sampling and crossed top-up from the leftover pool.
+Every file is read with the key `benign_flows`.
 
-**5. Pre-training pool (Lines 324–346)**
-The pre-training pool is composed of ALL the remaining flows, there is no fixed target nor 4:1 balancing at pool level:
-- Benign: every training benign flow not reserved for the few-shot pool (`pretrain_benign_idx`)
-- Malicious: all the DoH/MetaSploit flows left after the test and few-shot reservations (`pretrain_malicious_idx`)
-The 4:1 benign-to-malicious ratio is enforced only per epoch in Phase 2 (`PRETRAIN_EPOCH_BENIGN_TARGET` = 10000 vs `PRETRAIN_EPOCH_MALICIOUS_TARGET` = 2500, sampled with `CyclicFlowSampler`).
+**Malicious flows**: **MetaSploit** is loaded from `Dataset/Data/ms/ms_flows.pkl` using the key `malicious_flows`.
 
-At this point are created 3 label lists (Lines 350–359):
-- `labels`: It is a binary list that is used to train the model (`[0 benign, 1 malicious]`)
-- `fewshot_sampling_labels`: It is a list that is used to sample the few-shot support set, distinguishing the attack type (`[0 benign, 1 DoH, 2 MetaSploit]`)
-- `all_new_attack_labels`: It is a list that is used to count the number of sources in the few-shot support set, to ensure that the number of malicious samples is equal to `25 × n_sources` and the number of benign samples is equal to `min(200, benign_flows)`
+## 5. Splitting
+
+Global seed 42 is set on `random`, `numpy` and `torch` (plus CUDA). Local generators keep the allocation deterministic without disturbing the global RNG.
+
+1. **Benign**: shuffled with seed 42 $\rightarrow$ first 10000 to test, next 10000 to validation, all remaining to training.
+2. **Malicious test**: 2000 MetaSploit flows drawn with `random.Random(0)`, removed from the remainder.
+3. **Malicious validation**: 2000 flows drawn with `random.Random(1)` from what remains, removed again.
+4. **Training stream**:
+   - `train_benign_pool` = every remaining benign flow;
+   - `train_malicious_full` = every remaining MetaSploit flow;
+   - `train_malicious_mixed` = `round(p * len(train_malicious_full))` flows drawn with `random.Random(MIX_SEED)` (at least 1 if any are available);
+   - `train_malicious_unused` = the rest, exported for analysis only;
+   - `training_pool = train_benign_pool + train_malicious_mixed`;
+   - `background_traffic = training_pool`.
+
+No label list is built for training: membership in `train_malicious_mixed` is only logged/exported. Evaluation labels are created in Phase 3 of `__main__`, solely for metrics.
+
+## 6. Anti-leak guarantees
+
+- Test flows are reserved before any training allocation and never used for fitting, scoring or donor pools.
+- Validation flows are reserved next; they serve threshold calibration and reporting, never scorer fitting.
+- Normalization statistics are computed on the label-free `training_pool`, not on benign-only traffic - requiring known-benign data would leak label information in deployment.
+- The mixed malicious share in training is bounded by `MALICIOUS_MIX_FRACTION`; the scorer never sees which flows were mixed.

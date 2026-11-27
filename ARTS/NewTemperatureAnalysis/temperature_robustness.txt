@@ -1,0 +1,17 @@
+TEMPERATURE ROBUSTNESS CHECK - label-free ARTS
+================================================================
+Not an optimum search: no argmax, no significance test.
+Usable operating region: [0.02, 0.15]; representative default tau=0.15.
+
+tau      runs  F1 mean    F1 std    AUC mean   AUC std   Obf F1    Comb F1   
+0.01     1     0.0221        -      0.5373        -      0.1878    0.4488    
+0.02     3     0.9617     0.0045    0.9970     0.0018    0.9627    0.9616    
+0.15     3     0.9654     0.0033    0.9980     0.0005    0.9660    0.9656    
+3.0      1     0.7095        -      0.9907        -      0.7084    0.7033    
+10.0     1     0.6537        -      0.9355        -      0.6534    0.6528    
+
+F1/AUC = Clean scenario on validation with the label-free benign_region_quantile threshold;
+Obf F1 = mean over the 6 obfuscation scenarios; Comb F1 = Full_Combined (chained attack).
+The never-seen test pool is untouched.
+std is '-' for single-run temperatures; error bars are shown only for
+the replicated temperatures: [0.02, 0.15].

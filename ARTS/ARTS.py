@@ -1,76 +1,132 @@
 # %% [markdown]
-# # ARTS - Advanced Traffic Classification via Contrastive Learning
-# Implementation of the ARTS system for robust encrypted traffic classification using contrastive learning and few-shot adaptation. This notebook contains the complete codebase for the ARTS architecture, including data loading, model definition, training, and evaluation.
+# # ARTS - Aml Robust Tls Sentinel
+# 
+# Implementation of the **ARTS** system for robust encrypted traffic detection using **fully label-free contrastive learning** and **unsupervised benign-region discovery**. This notebook contains the end-to-end pipeline, covering data splitting, feature normalization, model definition, self-supervised pre-training, clustering-based scoring, label-free threshold calibration, and adversarial robustness evaluation.
+# 
+# **Core Deployment Assumption:** **Zero labels of any kind** are available during training, normalization, scoring, or calibration (neither known-clean benign traffic nor labeled malicious samples). The training stream (`training_pool`) consists of an unlabeled, benign-dominated traffic mixture contaminated by an unknown fraction $p$ of malicious flows (`MALICIOUS_MIX_FRACTION`). Ground-truth labels are strictly isolated for post-hoc evaluation and diagnostic reporting.
+# 
+# ---
+# 
+# ## Methodology Overview
+# 
+# ### 1. Flow representation & Label-free normalization (Phase 1)
+# * **Packet-level side-channel features:** Each encrypted TLS 1.3 flow is represented by its first $K = 20$ records (zero-padded if shorter). For each record $t \in \{1, \dots, K\}$, three encryption-invariant features are extracted:
+#   $$x_t = \big[\text{length}_t,\; \text{iat}_t,\; \text{direction}_t\big]$$
+#   where $\text{length}_t$ is the record size in bytes, $\text{iat}_t$ is the inter-arrival time, and $\text{direction}_t \in \{+1, -1\}$ encodes client-to-server (C2S) vs. server-to-client (S2C) direction.
+# * **Leak-free statistics estimation:** To accommodate heavy-tailed packet size and timing distributions without leaking class information, mean and standard deviation are computed over the entire unlabeled `training_pool` after applying $\log(1 + \cdot)$ to `length` and `iat`. Features are Z-score standardized while preserving raw `direction`.
+# 
+# ### 2. Model architecture (`ARTSModel`)
+# 1. **Dynamic behaviour generator (`DynamicBehaviourGenerator`):**
+#    * Projects raw packet features $[B, 20, 3]$ into a $D = 100$-dimensional latent space via a two-layer MLP ($\text{Linear}(3 \rightarrow 32) \rightarrow \text{GELU} \rightarrow \text{LayerNorm} \rightarrow \text{Linear}(32 \rightarrow 100)$).
+#    * Adds sinusoidal **positional encoding** ($\text{max\_len} = 20$) to preserve record ordering.
+#    * Applies a multi-layer **transformer encoder** ($4$ layers, $10$ self-attention heads, feedforward dimension $200$, dropout $0.1$) to capture inter-packet dependencies, producing a contextual **behaviour matrix** $\mathbf{M} \in \mathbb{R}^{B \times 20 \times 100}$.
+# 2. **Position-invariant aggregation & Deep encoder (`encoder_mlp`):**
+#    * Applies **global max pooling** across the $K = 20$ packet positions ($\max_{t=1\dots K} \mathbf{M}_{:, t, :} \in \mathbb{R}^{B \times 100}$) to obtain a position-invariant flow summary.
+#    * Maps the pooled vector through a single-layer encoder ($\text{Linear}(100 \rightarrow 512) \rightarrow \text{LayerNorm} \rightarrow \text{ReLU} \rightarrow \text{Dropout}(0.2)$) to extract the deep representation $h \in \mathbb{R}^{512}$.
+# 3. **Contrastive projection head (`projection_head`):**
+#    * A two-layer MLP ($\text{Linear}(512 \rightarrow 256) \rightarrow \text{ReLU} \rightarrow \text{Linear}(256 \rightarrow 128)$) used exclusively during Phase 2 contrastive pre-training and discarded at inference time. No supervised classification head is used.
+# 
+# ### 3. Self-supervised contrastive pre-training (Phase 2)
+# * **Protocol-compliant traffic augmentation:** Donor pools (S2C handshake length profiles and post-handshake record sequences) are built directly from the unlabeled `training_pool`. At each epoch, every sampled flow $x_i$ is paired with a stochastically obfuscated view $\tilde{x}_i$ generated at the raw record level prior to normalization via `c2_aware_augmentation_k20` (50% branch, optionally chained with INP/IBP) or via an independent stochastic composition of five **TLS 1.3 (RFC 8446 / RFC 7685) compliant** modules (`HPO`, `INP`, `APR`, `IDP`, `IBP`), scaled by a per-batch activation intensity drawn from $[\text{AUG\_PROB\_MIN}, \text{AUG\_PROB\_MAX}]$.
+# * **NT-Xent objective:** Given L2-normalized projections $z_i, z'_i \in \mathbb{R}^{128}$ for a batch of $N$ flow pairs ($2N$ views total), the encoder is trained end-to-end by minimizing the normalized temperature-scaled cross-entropy (**NT-Xent**) loss with temperature $\tau = 0.15$ (selected with an apposite temperature analysis):
+#   $$\mathcal{L}_{\text{NT-Xent}}(i) = -\log \frac{\exp\big(\text{sim}(z_i, z'_i) / \tau\big)}{\sum_{k=1,\, k \neq i}^{2N} \exp\big(\text{sim}(z_i, z_k) / \tau\big)}$$
+#   where $\text{sim}(u, v) = \frac{u^\top v}{\|u\|_2 \|v\|_2}$ denotes cosine similarity. Training runs with cyclic epoch sampling (`EPOCH_TOTAL_FLOWS = 12500`, `PRETRAIN_BATCH_SIZE = 256`), Adam (`lr = 1e-3`), mixed precision (AMP), and early stopping.
+# 
+# ### 4. Unsupervised benign-region discovery (Phase 3)
+# * **Clustering in embedding space:** Once pre-training converges, the encoder is frozen and L2-normalized 512-dimensional embeddings $\hat{h} = h / \|h\|_2$ are extracted for all flows in `training_pool`.
+# * **2-component GMM & `gmm2_mean` heuristic:** A 2-component diagonal-covariance gaussian mixture model is fitted once on the training embeddings without gradients or labels. Under the `gmm2_mean` heuristic, the **benign component** $c_{\text{benign}}$ is identified as the gaussian component whose L2-normalized centroid $\hat{\mu}_c$ maximizes cosine similarity with the normalized global mean $\hat{\mu}_{\text{global}}$ of the training pool:
+#   $$c_{\text{benign}} = \arg\max_{c \in \{0, 1\}} \big(\hat{\mu}_c^\top \hat{\mu}_{\text{global}}\big), \qquad c_{\text{malicious}} = 1 - c_{\text{benign}}$$
+# * **Continuous anomaly score:** Any flow with normalized embedding $\hat{h}$ is assigned a maliciousness score $s(\hat{h}) = P(c = c_{\text{malicious}} \mid \hat{h}) \in [0, 1]$.
+# 
+# ### 5. Label-free calibration & Robustness evaluation (Phase 4)
+# * **Phase 4a - Quantile threshold calibration (`benign_region_quantile`):** On an unlabeled validation set (`val_flows`), the binary decision threshold $\theta$ is set without ground-truth labels to the $(1 - \text{TARGET\_FPR})$ empirical quantile of the scores assigned to the benign GMM component (default $\text{TARGET\_FPR} = 0.01$).
+# * **Phase 4b - Never-seen test & Evasion scenarios:** Generalization and adversarial resilience are evaluated on a strictly disjoint test pool (`test_flows`) across **7 scenarios**: unmodified traffic (`Clean`) and **6 TLS 1.3 compliant obfuscation strategies** applied exclusively to raw malicious flows prior to normalization. They starts from the basic obfuscation approaches, that are mixed together to build up two attacks that can be realistically conducted by a potential attacker  (`IDP_Dummy`, `APR_Delay`, `INP_Noise`, `IBP_Benign`, `Handshake_Morphing`, and `Full_Combined`).
 
 # %% [markdown]
 # ### Imports of all the libraries/modules needed for the ARTS system
 
 # %%
-# Libraries and imports
-import numpy as np
-import multiprocessing
+# ==============================================================================
+# Libraries and imports (grouped by purpose)
+# ==============================================================================
+
+# --- System, OS & Runtime ---
 import os
 import sys
 import builtins
+
+# --- Logging, timestamps & Crash Diagnostics ---
+from datetime import datetime
 import traceback
 import faulthandler
-from datetime import datetime
+
+# --- Concurrency & Data serialization ---
+import multiprocessing
 import threading
+import pickle
+
+# --- Math, randomness & Numerical computing ---
+import math
+import random
+import numpy as np
+
+# --- Deep learning (PyTorch) ---
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
 from torch.utils.data import DataLoader, TensorDataset
-from sklearn.metrics import f1_score, roc_auc_score, recall_score, confusion_matrix, precision_recall_curve
-import pickle
-import random
-from collections import defaultdict
-import io
-import contextlib
-import math
+
+# --- Unsupervised scoring & Evaluation metrics (scikit-learn) ---
+from sklearn.mixture import GaussianMixture
+from sklearn.metrics import f1_score, roc_auc_score, recall_score, confusion_matrix
+
+# --- Visualization ---
 import matplotlib
 matplotlib.use("Agg")  # Headless backend: required when running under nohup / without a display
 import matplotlib.pyplot as plt
 import seaborn as sns
 
+# --- Unsupervised scoring & Evaluation metrics (scikit-learn) ---
+from scipy.special import expit
+from sklearn.mixture import GaussianMixture
+from sklearn.metrics import f1_score, roc_auc_score, recall_score, confusion_matrix
+
 # %% [markdown]
 # ### Parameters and configuration for dataset splits, training, and augmentation strategies
 
 # %%
-K = 20
-N_SHOT = 25
-BENIGN_MALICIOUS_RATIO = 4
-N_REPETITIONS = 100
-FEWSHOT_SUPPORT_BENIGN_TARGET = 200
-FOCAL_LOSS_GAMMA = 2.0
-BENIGN_TEST_POOL_SIZE = 10000
+# ==============================================================================
+# 1. FLOW REPRESENTATION & TLS 1.3 PARSING
+# ==============================================================================
+K = 20                    # Number of initial packets/records retained per flow
+HANDSHAKE_LIMIT = 8       # Fallback packet index limit when Client Finished is not detected
 
-PRETRAIN_EPOCH_MALICIOUS_TARGET = 2500
-PRETRAIN_EPOCH_BENIGN_TARGET = BENIGN_MALICIOUS_RATIO * PRETRAIN_EPOCH_MALICIOUS_TARGET
-FEWSHOT_BENIGN_POOL = 2000
-FEWSHOT_MALICIOUS_POOL = 2000
+
+# ==============================================================================
+# 2. DATASET SPLITS & ZERO-LABEL CONTAMINATION
+# Key sweep parameters below can be overridden via environment variables (os.getenv) without editing the notebook.
+# ==============================================================================
+# Fraction p in (0, 1] of the remaining malicious flows mixed into the unlabeled training_pool. Controls contamination without ever exposing class labels.
+MALICIOUS_MIX_FRACTION = float(os.getenv("ARTS_MALICIOUS_MIX_FRACTION", "0.5"))
+if not (0.0 < MALICIOUS_MIX_FRACTION <= 1.0):
+    raise ValueError(
+        f"ARTS_MALICIOUS_MIX_FRACTION must be in (0, 1], got {MALICIOUS_MIX_FRACTION}"
+    )
+
+# Local RNG seed used to sample the contaminating malicious subset (and per-batch augmentation intensities in Phase 2) without altering the global RNG state.
+MIX_SEED = int(os.getenv("ARTS_MIX_SEED", "7"))
+
+# Fixed reservation sizes for the disjoint validation and test pools
+VAL_BENIGN_POOL_SIZE = 10000
+VAL_MALICIOUS_TARGET = 2000
+BENIGN_TEST_POOL_SIZE = 10000
 TEST_MALICIOUS_TARGET = 2000
 
-TEMPERATURE = 0.55
 
-MAX_CPU_WORKERS = os.cpu_count() or 1
-CHECKPOINT_EVERY_EPOCHS = 1
-DEVICE = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
-USE_CUDA = DEVICE.type == "cuda"
-
-# Augmentation aliases
-IDP_Q = 0.3
-INP_P = 0.5
-IBP_PB = 0.3
-APR_FACTOR_MIN = 0.5
-APR_FACTOR_MAX = 1.5
-HANDSHAKE_LIMIT = 8
-
-# Plot generation configuration (Phase 4 robustness graphs, mirrors run_phase4_plots_sensitivity.py)
-ENABLE_PLOTS = True
-GRAPHS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "TrainingGraphs")
-
-# Model aliases
+# ==============================================================================
+# 3. MODEL ARCHITECTURE (ARTSModel)
+# ==============================================================================
 BEHAVIOUR_EMBED_DIM = 100
 DYNAMIC_BEHAVIOUR_NUM_HEADS = 10
 DYNAMIC_BEHAVIOUR_NUM_LAYERS = 4
@@ -78,14 +134,85 @@ DYNAMIC_BEHAVIOUR_DROPOUT = 0.1
 ENCODER_FEATURE_DIM = 512
 PROJECTION_DIM = 128
 PROJECTION_HIDDEN = 256
-CLASSIFIER_HIDDEN = 128
+
+
+# ==============================================================================
+# 4. PHASE 2: CONTRASTIVE PRE-TRAINING (NT-Xent)
+# ==============================================================================
+# Flows sampled per epoch from training_pool. With PRETRAIN_BATCH_SIZE=256 and drop_last=True, this yields 48 batches (12,288 flows actually used per epoch).
+EPOCH_TOTAL_FLOWS = 12500
+PRETRAIN_BATCH_SIZE = 256
+PRETRAIN_MAX_EPOCHS = int(os.getenv("ARTS_PRETRAIN_EPOCHS", "150"))
+TEMPERATURE = 0.15        # Temperature scaling parameter (tau) for NT-Xent loss
+
+
+# ==============================================================================
+# 5. TRAFFIC AUGMENTATION & OBFUSCATION (Phase 2 & Phase 4)
+# ==============================================================================
+IDP_Q = 0.45              # Max probability of injecting dummy TLS 1.3 records/bursts
+INP_P = 0.75              # Max probability of record length zero-padding & IAT jitter
+IBP_PB = 0.45             # Max probability of injecting benign donor packet bursts
+APR_FACTOR_MIN = 0.05     # Minimum IAT scaling factor (up to 20x temporal compression)
+APR_FACTOR_MAX = 12.0     # Maximum IAT scaling factor (up to 12x temporal dilation)
+
+# Per-batch activation intensity range during Phase 2 augmentation.
+# Kept strictly > 0.0 so augmented views never collapse into identical originals.
+AUG_PROB_MIN = float(os.getenv("ARTS_AUG_PROB_MIN", str(0.75)))
+AUG_PROB_MAX = float(os.getenv("ARTS_AUG_PROB_MAX", str(1.00)))
+
+TLS13_MIN_ENC_LEN = 17        # 0B payload + 1B inner ContentType + 16B AEAD tag (chaff AppData, RFC 8446 § 5.4)
+TLS13_MIN_HS_ENC_LEN = 18     # 1B min handshake payload + 17B overhead (RFC 8446 § 5.4)
+TLS13_MAX_ENC_LEN = 16401     # 16384B max plaintext + 1B ContentType + 16B AEAD tag (RFC 8446 § 5.2 & App. B.4)
+TLS13_OVERHEAD = 17           # 1B inner ContentType + 16B AEAD tag
+TLS13_CLOSE_NOTIFY = 19       # 2B alert + 1B inner ContentType + 16B AEAD tag
+TLS13_CCS_LEN = 1             # ChangeCipherSpec single-byte 0x01 (RFC 8446 § 5 & App. D.4)
+
+# Profili di lunghezza tipici del traffico Web/TLS legittimo (byte)
+BENIGN_SIZE_BUCKETS = [64, 128, 256, 512, 1024, 1380, 1460, 2048, 4096, 8192]
+
+
+# ==============================================================================
+# 6. PHASE 3 & PHASE 4: SCORING, CALIBRATION & DONOR REFINEMENT
+# ==============================================================================
+# Phase 3 unsupervised benign-region scoring
+SCORING_METHOD = "gmm2_mean"
+
+# Phase 4a label-free threshold calibration
+CALIBRATION_MODE = "benign_region_quantile"
+TARGET_FPR = float(os.getenv("ARTS_TARGET_FPR", "0.01"))
+
+# Phase 4 optional refinement of donor pools using the cluster-discovered benign region (disabled by default; uses full train_benign_pool when off).
+DONOR_REFINEMENT_FROM_CLUSTER = os.getenv("ARTS_DONOR_REFINEMENT_FROM_CLUSTER", "0") == "1"
+
+
+# ==============================================================================
+# 7. HARDWARE, CHECKPOINTING & VISUALIZATION
+# ==============================================================================
+MAX_CPU_WORKERS = os.cpu_count() or 1
+CHECKPOINT_EVERY_EPOCHS = 1
+DEVICE = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+USE_CUDA = DEVICE.type == "cuda"
+
+# Phase 4 robustness plots (directory is later suffixed with RUN_TAG)
+ENABLE_PLOTS = True
+GRAPHS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "TrainingGraphs")
 
 # %% [markdown]
-# ### Helper function that allows to capture all the console outputs to compose correctly the nohup log
+# ### Runtime logging & Crash diagnostics
+# Configures unbuffered console streams and global fault handlers so that logs redirected to disk (e.g., via `nohup`) remain real-time, timestamped, and complete in the event of crashes or silent exits:
+# - **Unbuffered streams & Timestamped `print`:** Enables line buffering on `stdout`/`stderr` and wraps `builtins.print` to prepend timestamps and enforce `flush=True`.
+# - **Crash & Exception hooks:** Activates `faulthandler` and registers custom `sys.excepthook` and `threading.excepthook` handlers to write full tracebacks to `stderr` on unhandled errors.
 
 # %%
+# ==============================================================================
+# RUNTIME LOGGING, STREAM FLUSHING & CRASH DIAGNOSTICS
+# ==============================================================================
 def _configure_reliable_file_logging_output():
-    # Disable stdout and stderr buffering to ensure logs are written immediately
+    """
+    Configures unbuffered stdout/stderr, timestamped auto-flushing print(),
+    faulthandler, and main/thread exception hooks for reliable background logging.
+    """
+    # --- 1. Stream buffering (stdout / stderr) ---
     for stream_name in ("stdout", "stderr"):
         stream = getattr(sys, stream_name, None)
         if stream is None:
@@ -95,73 +222,70 @@ def _configure_reliable_file_logging_output():
         except Exception:
             pass
 
-    # Definition of a new print function that adds the timestamp at each print and flushes the output stream
-    _original_print = builtins.print
-    def _print_flush(*args, **kwargs):
-        # With flush=True, print statements will be immediately flushed to the output stream, ensuring that logs are not lost in case of crashes or silent exits
-        kwargs.setdefault("flush", True)
-        # Composition of the timestamp
-        timestamp = datetime.now().strftime("[%Y-%m-%d %H:%M:%S]")
-        return _original_print(timestamp, *args, **kwargs)
-    
-    builtins.print = _print_flush
+    # --- 2. Timestamped & Auto-flushed print() ---
+    if not getattr(builtins.print, "_is_timestamped", False):
+        _original_print = builtins.print
 
-    # Activation of faulthandler that intercepts all the low level faults and prints the stack trace to stderr, which is crucial for debugging crashes and silent exits
+        def _print_flush(*args, **kwargs):
+            kwargs.setdefault("flush", True)
+            timestamp = datetime.now().strftime("[%Y-%m-%d %H:%M:%S]")
+            return _original_print(timestamp, *args, **kwargs)
+
+        _print_flush._is_timestamped = True
+        builtins.print = _print_flush
+
+    # --- 3. Native crash diagnostics (faulthandler) ---
     try:
         faulthandler.enable(all_threads=True, file=sys.stderr)
     except Exception:
         pass
 
-    # Definition of a custom exception handler that logs unhandled exceptions to stderr, which is crucial for debugging crashes and silent exits
+    # --- 4. Unhandled exception hooks (Main & Worker threads) ---
     def _log_unhandled_exception(exc_type, exc_value, exc_tb):
         print("[UNHANDLED EXCEPTION]", file=sys.stderr)
         traceback.print_exception(exc_type, exc_value, exc_tb, file=sys.stderr)
 
-    sys.excepthook = _log_unhandled_exception
-
-    # Definition of a custom thread exception handler that logs unhandled exceptions in threads to stderr, which is crucial for debugging crashes and silent exits in multi-threaded applications
     def _thread_excepthook(args):
         print(f"[THREAD EXCEPTION] thread={args.thread.name}", file=sys.stderr)
         traceback.print_exception(args.exc_type, args.exc_value, args.exc_traceback, file=sys.stderr)
 
+    sys.excepthook = _log_unhandled_exception
     if hasattr(threading, "excepthook"):
         threading.excepthook = _thread_excepthook
 
-# Calling of the function to configure reliable file logging output
+
 _configure_reliable_file_logging_output()
 
 # %% [markdown]
-# # Datasets import and configuration
-# The used dataset is composed of both benign and malicious traffic flows, which are used in different phases of the ARTS training and evaluation pipeline. The datasets are loaded from pre-processed pickle files containing the flow data.
-# These datasets are composed by the similar amount of data (~10k flows - 53,2% of benign and 46,8% of malicious) to ensure a balanced representation of benign and malicious traffic for training and evaluation.
-# The splits instead are designed to ensure that the training and evaluation phases are disjoint, with no overlap between the flows used in pre-training, few-shot fine-tuning, and testing. This is crucial to prevent data leakage and ensure that the model's performance is evaluated on unseen traffic patterns.
+# # Datasets Import & Splitting Configuration
 # 
-# ### Used datasets:
-# **Benign traffic**:
-# - Cipherspectrum
-# - DoH (Benign part)
-# - Real dataset
-# - Tranco
+# Loads pre-processed TLS 1.3 traffic flows from disk (`.pkl` files) and constructs disjoint **Training**, **Validation**, and **Test** pools under a **strictly label-free** assumption: no benign or malicious labels are ever used during normalization, contrastive pre-training, GMM scorer fitting, or quantile threshold calibration.
 # 
-# **Malicious traffic**:
-# - DoH (Malicious part)
-# - Metasploit
+# ### Loaded Datasets (Default Configuration)
+# * **Benign traffic sources:**
+#   * **CipherSpectrum** (`aes-128-gcm`, `aes-256-gcm`, `chacha20-poly1305`)
+#   * **DoH Benign** (`DoHBenign-NonDoH`)
+#   * **Real Dataset** (`realDataset_tls13`)
+#   * **Tranco** (`TLS13_tranco`)
+# * **Malicious traffic source:**
+#   * **MetaSploit** (TLS 1.3 Command-and-Control traffic)
+# 
+# ### Disjoint splitting & Zero-label contamination protocol
+# 1. **Evaluation reservation first:** Fixed-size **Test** and **Validation** pools are carved out deterministically from both benign and malicious collections before assembling the training set, ensuring zero overlap with evaluation data.
+# 2. **Contaminated training stream (`training_pool`):** All remaining benign flows (`train_benign_pool`) are combined with a fraction $p = \text{MALICIOUS\_MIX\_FRACTION}$ of the remaining malicious flows (`train_malicious_mixed`) into a single unlabeled stream used for Phase 1 normalization, Phase 2 contrastive pre-training, and Phase 3 GMM fitting. Ground-truth membership is retained exclusively for diagnostic logging and dataset export.
 
 # %%
-all_benign_flows = []                                                                                                                   # Benign traffic for background statistics, pre-training, and few-shot
+# ==============================================================================
+# 1. LOAD BENIGN DATASETS
+# ==============================================================================
+all_benign_flows = []    # Combined benign flows before splitting
+all_benign_sources = []  # Parallel list tracking the source dataset of each benign flow
 
-# Malicious pools used in both Pre-training (Phase 2) and Few-shot/Test (Phase 3/4)
-malicious_doh_flows = []                                                                                                                # Malicious flows included in the DoHBrw-2020 dataset (Only TLS 1.3)
-malicious_ms_flows = []                                                                                                                 # Malicious flows included in the MetaSploit C2 dataset (Only TLS 1.3)
-
-# ==================================================================================================
-#  1. Loading of all the benign flows from the various datasets (Real, DoH, Tranco, CipherSpectrum)
-# ==================================================================================================
 benign_datasets = [
     ('CipherSpectrumAes128', '../Dataset/Data/cipherspectrum/aes-128-gcm_flows.pkl'),
     ('CipherSpectrumAes256', '../Dataset/Data/cipherspectrum/aes-256-gcm_flows.pkl'),
     ('CipherSpectrumChaCha20', '../Dataset/Data/cipherspectrum/chacha20-poly1305_flows.pkl'),
-    ('DohBenign', '../Dataset/Data/DoH/benign_flows.pkl'),
+    ('DohBenign', '../Dataset/Data/DoH/DoHBenign-NonDoH_flows.pkl'),
     ('Real', '../Dataset/Data/realDataset/realDataset_tls13_flows.pkl'),
     ('Tranco', '../Dataset/Data/tranco/TLS13_tranco_flows.pkl'),
 ]
@@ -171,309 +295,198 @@ for name, path in benign_datasets:
         with open(path, 'rb') as f:
             data = pickle.load(f)
         flows = data.get('benign_flows', []) if isinstance(data, dict) else data
-        if name == 'Real':
-            flows = data.get('all_flows', []) if isinstance(data, dict) else data
         all_benign_flows.extend(flows)
+        all_benign_sources.extend([name] * len(flows))
         print(f"  {name} loaded: {len(flows)} benign flows")
     except FileNotFoundError:
         print(f"  {name} dataset not found. Continuing without it.")
 
-# ================================================================================
-#  2. Loading of the malicious flows from the DoHBrw-2020 and MetaSploit datasets 
-#     used in both Pre-training (Phase 2) and Few-shot/Test (Phase 3/4)
-# ================================================================================
 
-# Load DoHBrw-2020
-print("Loading DoHBrw-2020 dataset (New Attack - DNS Tunneling)")
-try:
-    with open('../Dataset/Data/DoH/malicious_flows.pkl', 'rb') as f:
-        doh_data = pickle.load(f)
-    malicious_doh_flows = doh_data.get('malicious_flows', []) if isinstance(doh_data, dict) else doh_data
-    print(f"  DoHBrw-2020 loaded: {len(malicious_doh_flows)} malicious flows")
-except FileNotFoundError:
-    print("  DoHBrw-2020 dataset not found.")
+# ==============================================================================
+# 2. LOAD MALICIOUS DATASET (MetaSploit TLS 1.3 C2)
+# Used across all pipeline phases: Phase 1 normalization (mixed subset), Phase 2 pre-training, Phase 3 scorer fitting/val AUC, and Phase 4 evaluation.
+# ==============================================================================
+malicious_ms_flows = []
 
-# Load MetaSploit
 print("Loading MetaSploit dataset (New Attack - C2 traffic)")
 try:
     with open('../Dataset/Data/ms/ms_flows.pkl', 'rb') as f:
         ms_data = pickle.load(f)
-    malicious_ms_flows = ms_data.get('all_flows', []) if isinstance(ms_data, dict) else ms_data
+    malicious_ms_flows = ms_data.get('malicious_flows', []) if isinstance(ms_data, dict) else ms_data
     print(f"  MetaSploit loaded: {len(malicious_ms_flows)} malicious flows")
 except FileNotFoundError:
     print("  MetaSploit dataset not found.")
 
 
-# ===============
-#  Configuration
-# ===============
+# ==============================================================================
+# 3. RUN TAGGING & ARTIFACT DIRECTORY CONFIGURATION
+# Tags every run-specific output so different sweep configurations never overwrite or silently reuse each other's models, scorers, graphs, or splits.
+# ==============================================================================
+RUN_TAG = (
+    f"zerolabel_mix{MALICIOUS_MIX_FRACTION}"
+    f"_ms{MIX_SEED}"
+    f"_sc{SCORING_METHOD}"
+)
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__)) if '__file__' in globals() else os.getcwd()
+GRAPHS_DIR = os.path.join(_BASE_DIR, f"TrainingGraphs_{RUN_TAG}")
+
+
+# ==============================================================================
+# 4. BENIGN DATASET SPLITTING (Test -> Validation -> Training)
+# ==============================================================================
 print(f"{'='*60}")
 print("Computing dataset splits")
 print(f"{'='*60}")
 
-# Set a fixed random seed for reproducibility of the splits and sampling across all phases
+# Fix global random seeds for deterministic dataset splitting
 random.seed(42)
 np.random.seed(42)
 torch.manual_seed(42)
 if torch.cuda.is_available():
     torch.cuda.manual_seed_all(42)
 
-# Reserve a fixed benign-only test pool so training data is not reused at evaluation time
-all_benign_indices = list(range(len(all_benign_flows)))                                                                                 # Obtain all the indices of the benign flows to perform the split
-random.shuffle(all_benign_indices)                                                                                                      # Shuffle the indices to ensure randomness in test and training pools selection
-test_benign_count = min(BENIGN_TEST_POOL_SIZE, len(all_benign_indices))                                                                 # Determine the number of benign flows to include in the test pool (Minimum between 10000 and total number of benign flows available)
-test_benign_indices = all_benign_indices[:test_benign_count]                                                                            # Obtain the indices of the benign flows reserved for testing (First N indices after shuffling)
-training_benign_indices = all_benign_indices[test_benign_count:]                                                                        # Obtain the indices of the benign flows reserved for training (Remaining indices after reserving the test pool)
+all_benign_indices = list(range(len(all_benign_flows)))
+random.shuffle(all_benign_indices)
 
-test_benign_from_pool = [all_benign_flows[i] for i in test_benign_indices]                                                              # Obtain the benign flows reserved for testing using the selected indices
-training_benign_flows = [all_benign_flows[i] for i in training_benign_indices]                                                          # Obtain the benign flows reserved for training using the selected indices
+# 4a. Never-seen test pool (reserved first)
+test_benign_count = min(BENIGN_TEST_POOL_SIZE, len(all_benign_indices))
+test_benign_indices = all_benign_indices[:test_benign_count]
 
-# ===============================================
-#  Phase 1: Background Traffic for Normalization
-# ===============================================
-background_traffic = training_benign_flows                                                                                              # Use all the training benign flows as background traffic for normalization statistics
+# 4b. Dedicated validation pool (reserved immediately after Test)
+remaining_benign_indices = all_benign_indices[test_benign_count:]
+val_benign_count = min(VAL_BENIGN_POOL_SIZE, len(remaining_benign_indices))
+val_benign_indices = remaining_benign_indices[:val_benign_count]
 
-# =================================================================================================
-#  Phase 2: Contrastive Pre-Training (4:1 per-epoch ratio)
-#   - Malicious: Flows from DoH + MetaSploit
-#   - Benign: Real traffic
-#   - The pre-training POOL contains ALL flows not reserved for few-shot or never-seen testing.
-#   - Per-epoch batches keep a fixed 4:1 ratio (PRETRAIN_EPOCH_BENIGN_TARGET : PRETRAIN_EPOCH_MALICIOUS_TARGET)
-#     by cycling through the pool with CyclicFlowSampler (different subsets per epoch, no repetition until exhausted).
-# =================================================================================================
-pretrain_attack_summary = {}                                                                                                            # Summary of the number of malicious flows selected from each source for pre-training, used for reporting and debugging
+# 4c. Training pool (all remaining benign flows)
+training_benign_indices = remaining_benign_indices[val_benign_count:]
 
-# Available malicious sources
-malicious_sources = [
-    ('DoH', malicious_doh_flows),
-    ('MetaSploit', malicious_ms_flows),
-]
-active_sources = [(name, flows) for name, flows in malicious_sources if len(flows) > 0]                                                 # Filter out sources that have no malicious flows available to avoid sampling from empty pools
+test_benign_from_pool = [all_benign_flows[i] for i in test_benign_indices]
+test_benign_sources = [all_benign_sources[i] for i in test_benign_indices]
+val_benign_from_pool = [all_benign_flows[i] for i in val_benign_indices]
+training_benign_flows = [all_benign_flows[i] for i in training_benign_indices]
 
-# Keep source-specific pools; never-seen test and few-shot reservations are removed first so that
-# the pre-training pool can be composed of ALL remaining flows (disjoint from few-shot and testing)
-remaining_malicious_by_source = {name: list(flows) for name, flows in active_sources}                                                  # Full malicious source pools before test/few-shot reservations
 
-# ============================================================================================
-# Dedicated Never-Seen Test Pool (reserved FIRST from the malicious sources)
-#  - Malicious: DoH + MetaSploit flows never used in pre-training or few-shot
-#  - Disjoint from every training phase and never scored during the few-shot repetitions
-#  - Fixed seed (0) guarantees deterministic, reproducible allocation
-# ============================================================================================
-test_doh_pool = remaining_malicious_by_source.get('DoH', [])                                                                            # DoH malicious flows available for the never-seen test pool
-test_ms_pool = remaining_malicious_by_source.get('MetaSploit', [])                                                                      # MetaSploit malicious flows available for the never-seen test pool
-n_test_sources = (len(test_doh_pool) > 0) + (len(test_ms_pool) > 0)                                                                     # Number of malicious sources with at least one flow available for the never-seen test pool
-test_malicious_pool = []                                                                                                                # Final never-seen malicious test pool composed of sampled DoH and MetaSploit flows for testing
-test_malicious_attack_labels = []                                                                                                       # Labels for never-seen malicious test pool with 1 for DoH and 2 for MetaSploit
-if n_test_sources > 0:
-    test_rng = random.Random(0)                                                                                                        # Local random generator with fixed seed for deterministic, reproducible allocation of the never-seen test pool, leaving the global random state untouched so that the subsequent training phases remain identical to the baseline run
-    per_source_test = TEST_MALICIOUS_TARGET // n_test_sources                                                                          # Target number of never-seen malicious test flows to sample from each source
-    test_doh_sample = min(len(test_doh_pool), per_source_test)                                                                         # Number of DoH malicious flows to reserve for the test pool (Minimum between DoH flows available and target per source)
-    test_ms_sample = min(len(test_ms_pool), TEST_MALICIOUS_TARGET - test_doh_sample)                                                   # Number of MetaSploit malicious flows to reserve for the test pool (Minimum between MetaSploit flows available and remaining target)
-    sampled_test_doh = test_rng.sample(test_doh_pool, test_doh_sample) if test_doh_sample > 0 else []                                  # DoH malicious flows reserved for the never-seen test pool
-    sampled_test_ms = test_rng.sample(test_ms_pool, test_ms_sample) if test_ms_sample > 0 else []                                      # MetaSploit malicious flows reserved for the never-seen test pool
-    test_malicious_pool = sampled_test_doh + sampled_test_ms                                                                           # Final never-seen malicious test pool combining the reserved DoH and MetaSploit flows
-    test_malicious_attack_labels = [1] * len(sampled_test_doh) + [2] * len(sampled_test_ms)                                            # Labels of the never-seen malicious test pool with 1 for DoH and 2 for MetaSploit
-    selected_test_ids = {id(x) for x in test_malicious_pool}                                                                           # IDs of the malicious flows reserved for the never-seen test pool to exclude them from few-shot and pre-training
-    # Remove reserved test flows from the available pools to keep every phase disjoint
-    remaining_malicious_by_source['DoH'] = [x for x in test_doh_pool if id(x) not in selected_test_ids]                                # DoH malicious flows remaining after the never-seen test reservation
-    remaining_malicious_by_source['MetaSploit'] = [x for x in test_ms_pool if id(x) not in selected_test_ids]                          # MetaSploit malicious flows remaining after the never-seen test reservation
+# ==============================================================================
+# 5. MALICIOUS DATASET SPLITTING (Test -> Validation -> Contamination Mix)
+# Evaluation pools are reserved first using isolated local RNGs so they remain strictly disjoint from the training stream and invariant to MIX_SEED.
+# ==============================================================================
+remaining_malicious = list(malicious_ms_flows)
+
+# 5a. Never-seen malicious test pool (fixed local seed=0)
+test_malicious_pool = []
+test_malicious_source_names = []
+sampled_test_ms = []
+
+if remaining_malicious:
+    test_rng = random.Random(0)
+    test_ms_sample = min(len(remaining_malicious), TEST_MALICIOUS_TARGET)
+    sampled_test_ms = test_rng.sample(remaining_malicious, test_ms_sample)
+    test_malicious_pool = list(sampled_test_ms)
+    test_malicious_source_names = ['MetaSploit'] * len(sampled_test_ms)
+    selected_test_ids = {id(x) for x in test_malicious_pool}
+    remaining_malicious = [x for x in remaining_malicious if id(x) not in selected_test_ids]
 
 print(f"  Reserved never-seen malicious test pool: {len(test_malicious_pool)} flows "
-      f"(DoH={len(sampled_test_doh) if n_test_sources > 0 else 0}, "
-      f"MetaSploit={len(sampled_test_ms) if n_test_sources > 0 else 0})")
+      f"(MetaSploit={len(sampled_test_ms)})")
 
-# ======================================================================
-#  Phase 3: Few-Shot Fine-tuning
-#   - Benign: 2000 flows
-#   - Malicious: DoH e MetaSploit (Only flows not reserved for the never-seen test pool)
-# ======================================================================
-doh_remaining = remaining_malicious_by_source.get('DoH', [])                                                                            # Remaining DoH malicious flows after reserving the test pool, used for few-shot sampling (Flows from DoH not selected for the never-seen test)
-ms_remaining = remaining_malicious_by_source.get('MetaSploit', [])                                                                      # Remaining MetaSploit malicious flows after reserving the test pool, used for few-shot sampling (Flows from MetaSploit not selected for the never-seen test)
-n_doh_avail = len(doh_remaining)                                                                                                        # Number of DoH malicious flows available for few-shot fine-tuning (Number of flows from DoH not used in the test pool)
-n_ms_avail = len(ms_remaining)                                                                                                          # Number of MetaSploit malicious flows available for few-shot fine-tuning (Number of flows from MetaSploit not used in the test pool)
-n_sources = (n_doh_avail > 0) + (n_ms_avail > 0)                                                                                        # Number of malicious sources available for few-shot fine-tuning (Count of sources that have at least one flow available for few-shot after reserving the test pool)
-if n_sources > 0:
-    per_source = FEWSHOT_MALICIOUS_POOL // n_sources                                                                                    # Target number of malicious flows to sample from each source for few-shot fine-tuning
-    doh_sample = min(n_doh_avail, per_source)                                                                                           # Number of DoH malicious flows to sample for few-shot fine-tuning (Minimum between DoH flows and target per source)
-    ms_sample = min(n_ms_avail, FEWSHOT_MALICIOUS_POOL - doh_sample)
+# 5b. Dedicated validation malicious pool (fixed local seed=1)
+val_ms_pool = list(remaining_malicious)
+val_malicious_pool = []
+sampled_val_ms = []
 
-    # Shuffle and sample malicious flows for few-shot fine-tuning from each source, ensuring randomness and disjoint samples between test and few-shot phases
-    sampled_doh = random.sample(doh_remaining, doh_sample) if doh_sample > 0 else []
-    sampled_ms = random.sample(ms_remaining, ms_sample) if ms_sample > 0 else []
+if val_ms_pool:
+    val_rng = random.Random(1)
+    val_ms_sample = min(len(val_ms_pool), VAL_MALICIOUS_TARGET)
+    sampled_val_ms = val_rng.sample(val_ms_pool, val_ms_sample) if val_ms_sample > 0 else []
+    val_malicious_pool = list(sampled_val_ms)
+    selected_val_ids = {id(x) for x in val_malicious_pool}
+    remaining_malicious = [x for x in val_ms_pool if id(x) not in selected_val_ids]
 
-    # Top-up from the remaining malicious pool if one source is small
-    selected_ids = {id(x) for x in (sampled_doh + sampled_ms)}                                                                          # IDs of flows from both sources that have been selected for few-shot fine-tuning
-    leftover_doh = [x for x in doh_remaining if id(x) not in selected_ids]                                                              # Remaining DoH flows not selected for few-shot fine-tuning used for potential top-up if needed
-    leftover_ms = [x for x in ms_remaining if id(x) not in selected_ids]                                                                # Remaining MetaSploit flows not selected for few-shot fine-tuning used for potential top-up if needed
-    extra_needed = FEWSHOT_MALICIOUS_POOL - (len(sampled_doh) + len(sampled_ms))                                                        # Additional malicious flows needed to meet the target
-    if extra_needed > 0:
-        leftover_all = [('DoH', x) for x in leftover_doh] + [('MetaSploit', x) for x in leftover_ms]                                    # Combined pool of remaining malicious flows from both sources for potential top-up if initial sampling did not meet the target
-        if leftover_all:
-            extra = random.sample(leftover_all, min(extra_needed, len(leftover_all)))                                                  # Randomly sample additional malicious flows from combined leftover pool to meet few-shot target if needed
-            for src, flow in extra:
-                # Add extra flows to respective source's sampled list
-                if src == 'DoH':
-                    sampled_doh.append(flow)
-                else:
-                    sampled_ms.append(flow)
-# If there are no sources with malicious flows available for few-shot fine-tuning, initialize sampled lists as empty to avoid errors in later processing
-else:
-    sampled_doh, sampled_ms = [], []
+print(f"  Reserved validation malicious pool: {len(val_malicious_pool)} flows "
+      f"(MetaSploit={len(sampled_val_ms)})")
 
-# =================================================================================================
-#  Pre-training pool: ALL remaining flows (not reserved for few-shot or never-seen testing)
-#  - Malicious: all DoH/MetaSploit flows left after the test and few-shot reservations
-#  - Benign: all training benign flows left after the few-shot reservation
-# =================================================================================================
-selected_fewshot_ids = {id(x) for x in (sampled_doh + sampled_ms)}                                                                      # IDs of the flows already selected for few-shot fine-tuning to exclude them from the pre-training pool
-pretrain_malicious = []                                                                                                                 # Malicious flows selected for pre-training (all flows not reserved for few-shot or testing)
-for source_name, source_flows in active_sources:
-    source_pool = remaining_malicious_by_source.get(source_name, [])                                                                    # Source pool after the never-seen test reservation
-    leftover = [x for x in source_pool if id(x) not in selected_fewshot_ids]                                                            # Source flows not used in few-shot or testing, available for pre-training
-    pretrain_malicious.extend(leftover)                                                                                                 # Add the remaining flows to the pre-training malicious pool
-    pretrain_attack_summary[source_name] = len(leftover)                                                                                # Update the summary with the number of malicious flows available for pre-training from the current source
-pretrain_malicious_traffic = list(pretrain_malicious)                                                                                   # Malicious flows reserved for the pre-training pool
 
-# Benign splits: reserve the few-shot pool FIRST, then ALL remaining benign flows go to pre-training
-benign_indices = list(range(len(training_benign_flows)))                                                                                # Indices of training benign flows to perform pre-training and few-shot pools splits
-random.shuffle(benign_indices)                                                                                                         # Shuffle indices of training benign flows to ensure randomness in selection for pre-training and few-shot pools
-n_fewshot_benign = min(FEWSHOT_BENIGN_POOL, len(benign_indices))                                                                        # Number of benign flows to include in the few-shot fine-tuning pool (Minimum between FEWSHOT_BENIGN_POOL and the available benign flows)
-fewshot_benign_idx = benign_indices[:n_fewshot_benign]                                                                                  # Indices of benign flows selected for few-shot fine-tuning (First N indices after shuffling based on the benign flows for few-shot)
-pretrain_benign_idx = benign_indices[n_fewshot_benign:]                                                                                 # Indices of ALL remaining benign flows for pre-training (Everything not reserved for few-shot)
+# ==============================================================================
+# 6. LABEL-FREE TRAINING STREAM ASSEMBLY
+# - train_benign_pool      : All remaining benign flows
+# - train_malicious_full   : All remaining MetaSploit flows after Test/Val splits
+# - train_malicious_mixed  : Fraction p=MALICIOUS_MIX_FRACTION of train_malicious_full
+# - train_malicious_unused : Excluded malicious remainder (saved for export/audit only)
+# - training_pool          : Combined unlabeled stream (benign + mixed malicious)
+# ==============================================================================
+train_benign_pool = list(training_benign_flows)
+train_malicious_full = list(remaining_malicious)
 
-pretrain_benign_traffic = [training_benign_flows[i] for i in pretrain_benign_idx]                                                      # Benign flows reserved for the pre-training pool (all remaining flows)
-pretrain_traffic = pretrain_benign_traffic + pretrain_malicious_traffic                                                                # Final pre-training traffic pool composed of all remaining benign and malicious flows
-n_benign_pretrain = len(pretrain_benign_traffic)                                                                                        # Final number of benign flows in the pre-training pool (All flows not reserved for few-shot or testing)
-n_malicious_pretrain = len(pretrain_malicious_traffic)                                                                                  # Final number of malicious flows in the pre-training pool (All flows not reserved for few-shot or testing)
+# Draw contaminating malicious flows using a local RNG (global RNG state untouched)
+target_mixed = int(round(MALICIOUS_MIX_FRACTION * len(train_malicious_full)))
+target_mixed = min(target_mixed, len(train_malicious_full))
+if train_malicious_full and target_mixed < 1:
+    target_mixed = 1
 
-all_new_attacks = sampled_doh + sampled_ms                                                                                              # Final few-shot malicious pool composed of the sampled DoH and MetaSploit flows for few-shot fine-tuning
-all_new_attack_labels = [1] * len(sampled_doh) + [2] * len(sampled_ms)                                                                  # Labels for few-shot malicious pool with 1 for DoH and 2 for MetaSploit to distinguish between attack types in few-shot fine-tuning and testing
+mix_rng = random.Random(MIX_SEED)
+train_malicious_mixed = mix_rng.sample(train_malicious_full, target_mixed) if target_mixed > 0 else []
+chosen_ids = {id(x) for x in train_malicious_mixed}
+train_malicious_unused = [x for x in train_malicious_full if id(x) not in chosen_ids]
 
-labeled_flows = [training_benign_flows[i] for i in fewshot_benign_idx] + all_new_attacks                                                # Final few-shot fine-tuning pool composed of selected benign flows and all new attack flows for few-shot fine-tuning
-labels = [0] * len(fewshot_benign_idx) + [1] * len( all_new_attacks)                                                                    # Labels for few-shot fine-tuning pool with 0 for benign and 1 for all new attacks used in few-shot fine-tuning phase where model learns to distinguish between benign and malicious without differentiating attack types
-fewshot_sampling_labels = [0] * len(fewshot_benign_idx) + all_new_attack_labels                                                         # Labels for few-shot fine-tuning pool with 0 for benign and specific labels for each attack type (1 for DoH and 2 for MetaSploit)
+# Single unlabeled stream used across Phase 1 (normalization), Phase 2 (pre-training), and Phase 3 (GMM benign-region discovery)
+# No labels are attached
+training_pool = list(train_benign_pool) + list(train_malicious_mixed)
+background_traffic = training_pool
 
-n_new_attack_sources = len(set(all_new_attack_labels))                                                                                  # Count of unique labels in few-shot malicious pool
-n_malicious_support_total = N_SHOT * n_new_attack_sources
-n_benign_support_total = min(FEWSHOT_SUPPORT_BENIGN_TARGET, len(fewshot_benign_idx))                                                    # Number of benign samples to include in few-shot support set (Minimum between FEWSHOT_SUPPORT_BENIGN_TARGET and number of benign flows selected for few-shot fine-tuning)
+n_benign_train = len(train_benign_pool)
+n_malicious_mixed_total = len(train_malicious_mixed)
+malicious_share = n_malicious_mixed_total / max(len(training_pool), 1)
 
-# ======================
-# Phase 4: Testing flows
-# ======================
-# Summary
+
+# ==============================================================================
+# 7. FINAL DATASET SPLIT & PIPELINE SUMMARY
+# Ground-truth counts are displayed strictly for diagnostic logging.
+# ==============================================================================
 print("")
-print(f"Final dataset configuration:")
-print(f"  Phase 1 — Normalization Background: {len(background_traffic)} flows (Real/Benign Traffic)")
+print(f"Final dataset configuration (ZERO LABELS):")
+print(f"  Malicious source: {'MetaSploit' if malicious_ms_flows else 'none'}")
+print(f"  Phase 1 - Normalization Background (training_pool): {len(background_traffic)} flows")
 print(f"    Reserved benign test pool: {len(test_benign_from_pool)} flows")
-print(f"  Phase 2 — Pre-training Contrastive: pool of {len(pretrain_traffic)} flows")
-print(f"    Benign pool (Real Traffic): {n_benign_pretrain} flows")
-print(f"    Malicious pool (DoH + MetaSploit): {n_malicious_pretrain} flows")
-print(f"    Epoch batch: {PRETRAIN_EPOCH_BENIGN_TARGET} benign / {PRETRAIN_EPOCH_MALICIOUS_TARGET} malicious "
-      f"({PRETRAIN_EPOCH_BENIGN_TARGET / max(PRETRAIN_EPOCH_MALICIOUS_TARGET, 1):.1f}:1)")
-print(f"  Phase 3 — Few-Shot Fine-tuning:")
-print(f"    Benign pool (Real Traffic): {len(fewshot_benign_idx)} flows")
-print(f"    New Attacks pool: DoH={len(sampled_doh)}, MetaSploit={len(sampled_ms)}")
-print(f"    N-shot per class: {N_SHOT}")
-print(f"  Phase 4 — Testing:")
+print(f"    Reserved benign validation pool: {len(val_benign_from_pool)} flows")
+print(f"  Phase 2 - Label-free contrastive pre-training pool: {len(training_pool)} flows")
+print(f"    Benign flows: {n_benign_train} flows")
+print(f"    Mixed malicious flows: {n_malicious_mixed_total} flows ({malicious_share * 100:.1f}% of pool)")
+print(f"    Unused malicious flows (export only): {len(train_malicious_unused)} flows")
+print(f"    Malicious mix fraction p={MALICIOUS_MIX_FRACTION} (MIX_SEED={MIX_SEED})")
+print(f"    Epoch budget: {EPOCH_TOTAL_FLOWS} requested / "
+      f"{(EPOCH_TOTAL_FLOWS // PRETRAIN_BATCH_SIZE) * PRETRAIN_BATCH_SIZE} used "
+      f"({EPOCH_TOTAL_FLOWS // PRETRAIN_BATCH_SIZE} batches x {PRETRAIN_BATCH_SIZE}; drop_last)")
+print(f"  Phase 3 - Label-free clustering-based scoring: {SCORING_METHOD}")
+print(f"  Validation Set:")
+print(f"    Benign flows: {len(val_benign_from_pool)}")
+print(f"    Malicious flows: {len(val_malicious_pool)}")
+print(f"  Phase 4 - Evaluation on never-seen flows:")
 print(f"    Reserved benign test pool: {len(test_benign_from_pool)} flows")
+print(f"    Reserved malicious test pool: {len(test_malicious_pool)} flows")
 print(f"{'='*60}")
 
 # %% [markdown]
-# # ARTS Architecture
-# Composed of 3 main modules:
+# ## Dynamic Behaviour Matrix Generation Modules
 # 
-# 1. **Dynamic Behaviour Generator**: Transformer-based architecture that generates Behaviour Matrices
-#     - Projects raw packet features [length, IAT, direction] to 100-dimensional embeddings
-#     - Uses positional encoding and multi-head self-attention to capture contextual patterns
-#     - Replaces fixed-window context with learned self-attention mechanisms
+# Transforms raw packet-level side-channel sequences into contextual **behaviour matrices** ($\mathbb{R}^{B \times K \times D}$, with $K = 20$ and $D = 100$) learned end-to-end via self-attention:
 # 
-# 2. **Encoder-Decoder Components**:
-#     - **Encoder MLP (unfrozen with 0.1x learning rate during fine-tuning)**: processes Behaviour matrices for deep feature extraction
-#     - **Projection Head**: For contrastive learning during pre-training phase
-#     - **Classifier Head**: Fully connected layer trained during few-shot fine-tuning
-# 
-# 3. **C2-Aware Traffic Augmentation**: Sophisticated obfuscation strategies
-#     - **Traffic Morphing**: Matches C2 handshake patterns to benign profiles (first 8 packets)
-#     - **Intelligent Dummy Insertion**: Context-aware fake packets (ACK/Fragment types)
-#     - **Augmentation Pipeline**: Combined with APR, INP, IBP, and handshake padding
-# 
-# ### Training Pipeline (4 Phases)
-# - **Phase 1**: Build normalization statistics from background traffic
-# - **Phase 2**: Contrastive pre-training on unlabeled traffic (4:1 benign:malicious ratio)
-# - **Phase 3**: Few-shot fine-tuning (N-shot per class, 100 repetitions)
-# - **Phase 4**: Robustness evaluation and wild/zero-day testing with 6 obfuscation strategies
-# 
-# ### Encoder Behavior During Fine-tuning
-# Unlike standard implementations:
-# - **Behaviour Generator**: FROZEN (Transformer weights preserved)
-# - **Encoder MLP**: UNLOCKED with reduced learning rate (0.1x classifier rate) for gradual adaptation
-# - **Classifier Head**: UNFROZEN with normal learning rate for task-specific learning
-
-# %% [markdown]
-# ### Traffic Classifier Construction
-# 
-# Designed to distinguish between benign and malicious traffic with limited labeled samples
-# 
-# Process is divided into two distinct phases: Unsupervised Contrastive Pre-training and Supervised Fine-tuning
-# 
-# #### Contrastive Learning (Pre-training Phase)
-# 
-# Is used contrastive learning to train an encoder using a large volume of unlabeled traffic samples
-# - Goal: Learn a "deep representation" where the original traffic flow and its augmented version are close to each other while dissimilar flows are pushed apart
-# 
-# **Encoder Architecture**
-# Encoder built using a single-layer MLP with 512-dim output, LayerNorm and ReLU activations for feature extraction from Behaviour matrices
-# - Input: Behaviour Matrix (20 packets × 100-dim embeddings) after global max pooling → 100-dim feature vector
-# - Output: 512-dim deep representation via MLP encoder
-# - Design: Lightweight and efficient, optimized for transformer-based embeddings
-# 
-# **Similarity Calculation**
-# For a given batch of traffic samples the model calculates the cosine similarity between the representation of an original flow ($s_i$) and its augmented counterpart ($s'_j$)
-# 
-# The similarity formula is defined as:
-# 
-# $$
-# sim(s_{i},s_{j}^{\prime})=\frac{s_{i}^{T}s_{j}^{\prime}}{||s_{i}||||s_{j}^{\prime}||}
-# $$
-# 
-# Where $s_i$ and $s'_j$ represent the deep representations extracted by the encoder
-# 
-# **Loss Function**
-# To optimize the model is minimized a contrastive loss function that maximizes the similarity between positive pairs (original and augmented versions of the same flow) while minimizing the similarity with negative pairs (other samples in the batch)
-# 
-# The loss function for a specific flow sample is defined as:
-# $$
-# \mathcal{L} = -\log \frac{\exp(sim(s_i, s'_i))}{\sum_{k=1, k \neq i}^{2Q} \exp(sim(s_i, s_k))}
-# $$
-# 
-# **Where:**
-# * $2Q$: Total number of samples in the batch (including original and augmented views)
-# * Denominator sums over all samples $k$ in the batch where $k \neq i$
-# 
-# #### Supervised Learning (Fine-tuning Phase)
-# Once the deep representation is learned the second phase involves training a classifier using a small set of labeled data
-# * **Behaviour Generator:** Frozen to preserve learned feature transformation via transformer
-# * **Encoder MLP:** Unfrozen with reduced learning rate (0.1x) for gradual adaptation on limited labeled samples
-# * **Classifier Head:** Fully connected layer with normal learning rate (1x) for task-specific learning
-# * **Few-Shot Adaptation:** Limited labeled data (N-shot per class) with differential learning rates prevents feature collapse and catastrophic forgetting of pre-trained representations
-
-# %% [markdown]
-# # Dynamic Behaviour Matrix Generation Modules
-# Positional Encoding + Self-Attention Transformer for end-to-end learning
-# This matrix is used to effectively differentiate between benign and malicious encrypted network traffic, allowing the ARTS system to learn deep representations from unlabeled data through contrastive learning
-# 
-# **Core Purpose and Function**
-# 
-# The primary goal of the Behaviour Matrix is to capture distinctive behavioral patterns that remain visible even when packet payloads are encrypted. Unlike traditional methods that might rely on simple statistical averages, the Behaviour Matrix preserves fine-grained contextual and temporal information, making it resilient to traffic obfuscation strategies like dummy packet injection or random delays.
+# * **Why a contextual behaviour Mmatrix:** Even when TLS 1.3 payloads are encrypted, packet sizes, inter-arrival times (IAT), and directions retain structural signatures. Unlike static statistical summaries or fixed-window heuristics, learned multi-head self-attention models global inter-packet dependencies across the entire flow prefix, improving resilience against dummy packet injection and timing perturbations.
+# * **Module pipeline:**
+#   1. **Feature projection MLP:** Maps the 3 normalized packet features (`[length, iat, direction]`) into a $D$-dimensional latent space (`3 -> 32 -> 100` with `GELU` and `LayerNorm`).
+#   2. **Sinusoidal positional encoding (`PositionalEncoding`):** Injects deterministic sequence-order information so the permutation-equivariant Transformer distinguishes packet positions $1 \dots K$.
+#   3. **Transformer encoder (`DynamicBehaviourGenerator`):** Applies multi-head self-attention (`num_heads=10`, `num_layers=4`, `dim_feedforward=200`, `dropout=0.1`) to produce the contextual Behaviour Matrix.
 
 # %%
+# ==============================================================================
+# DYNAMIC BEHAVIOUR MATRIX GENERATION (Positional Encoding + Transformer)
+# ==============================================================================
+
 class PositionalEncoding(nn.Module):
     """
-    Positional encoding module for Transformer encoder.
-    Injects positional information into the embeddings so the model knows the order of packets.
+    Sinusoidal positional encoding module for the Transformer encoder.
+    Injects deterministic sequence-order signals into packet embeddings.
     """
-    def __init__(self, d_model, max_len=20):
+    def __init__(self, d_model, max_len=K):
         super(PositionalEncoding, self).__init__()
         pe = torch.zeros(max_len, d_model)
         position = torch.arange(0, max_len, dtype=torch.float).unsqueeze(1)
@@ -486,301 +499,212 @@ class PositionalEncoding(nn.Module):
     def forward(self, x):
         """
         Args:
-            x: Tensor of shape [batch_size, seq_len, d_model]
+            x: Packet embedding tensor of shape [batch_size, seq_len, d_model]
         Returns:
-            x with positional encoding added
+            Tensor of shape [batch_size, seq_len, d_model] with positional encoding added
         """
-        x = x + self.pe[:, :x.size(1), :]
-        return x
+        return x + self.pe[:, :x.size(1), :]
 
 
 class DynamicBehaviourGenerator(nn.Module):
     """
-    Generates dynamic Behaviour Matrix embeddings with a Transformer encoder.
-    Takes raw packet features [20, 3] and generates a contextual Behaviour Matrix [20, 100].
-    
-    The 3 features are: [Normalized_Length, Normalized_IAT, Direction]
-    The output is a 100-dimensional embedding for each packet, learned via self-attention.
+    Generates contextual Behaviour Matrix embeddings via a Transformer encoder.
+    Maps raw packet feature sequences [B, K, 3] to contextual embeddings [B, K, D],
+    replacing fixed-window context heuristics with learned multi-head self-attention.
     """
-    def __init__(self, input_features=3, embed_dim=100, num_heads=4, num_layers=2, dropout=0.1):
+    def __init__(
+        self,
+        input_features=3,
+        embed_dim=BEHAVIOUR_EMBED_DIM,
+        num_heads=DYNAMIC_BEHAVIOUR_NUM_HEADS,
+        num_layers=DYNAMIC_BEHAVIOUR_NUM_LAYERS,
+        dropout=DYNAMIC_BEHAVIOUR_DROPOUT,
+        max_len=K,
+    ):
         """
         Args:
-            input_features: Number of raw features per packet (3: length, iat, direction)
-            embed_dim: Output embedding dimension (B = 100 in the paper)
-            num_heads: Number of attention heads
-            num_layers: Number of Transformer encoder layers
-            dropout: Dropout rate
+            input_features: Raw features per packet (3: normalized_length, normalized_iat, direction)
+            embed_dim: Output packet embedding dimension (default: BEHAVIOUR_EMBED_DIM = 100)
+            num_heads: Number of self-attention heads (default: DYNAMIC_BEHAVIOUR_NUM_HEADS = 10)
+            num_layers: Number of Transformer encoder layers (default: DYNAMIC_BEHAVIOUR_NUM_LAYERS = 4)
+            dropout: Dropout probability in Transformer layers (default: DYNAMIC_BEHAVIOUR_DROPOUT = 0.1)
+            max_len: Maximum supported packet sequence length (default: K = 20)
         """
         super(DynamicBehaviourGenerator, self).__init__()
-        
-        # 1. Linear projection: maps 3 raw features to embed_dim dimensions
-        #    Projects raw packet features into the embedding space
+
+        # 1. Feature projection MLP: maps 3 raw packet features into embed_dim space
         self.linear_projection = nn.Sequential(
             nn.Linear(input_features, 32),
             nn.GELU(),
             nn.LayerNorm(32),
-            nn.Linear(32, embed_dim)
+            nn.Linear(32, embed_dim),
         )
-        
-        # 2. Positional encoding: injects temporal/positional information
-        self.pos_encoder = PositionalEncoding(embed_dim, max_len=20)
-        
-        # 3. Transformer encoder: applies self-attention to capture global context
-        #    Replaces fixed-window context with self-attention
+
+        # 2. Positional encoding: injects packet order information
+        self.pos_encoder = PositionalEncoding(embed_dim, max_len=max_len)
+
+        # 3. Transformer encoder: captures global inter-packet context via self-attention
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=embed_dim,
             nhead=num_heads,
             dim_feedforward=embed_dim * 2,
-            batch_first=True,  # Input/output format: [batch, seq, features]
-            dropout=dropout
+            batch_first=True,  # Tensor layout: [batch, seq, features]
+            dropout=dropout,
         )
         self.transformer_encoder = nn.TransformerEncoder(
             encoder_layer,
-            num_layers=num_layers
+            num_layers=num_layers,
         )
 
     def forward(self, raw_packets):
         """
         Args:
-            raw_packets: Tensor of shape [batch_size, 20, 3]
-                        - batch_size: number of flows
-                        - 20: K packets
-                        - 3: features (length, iat, direction)
-        
+            raw_packets: Tensor of shape [batch_size, K, 3]
+                - batch_size: Number of flows in the batch
+                - K: Number of initial packets per flow (default: 20)
+                - 3: Packet features [normalized_length, normalized_iat, direction]
         Returns:
-            behaviour_matrix: Tensor of shape [batch_size, 20, 100]
-                       This is the contextual Behaviour Matrix, learned end-to-end
+            behaviour_matrix: Contextual Behaviour Matrix of shape [batch_size, K, embed_dim]
         """
-        # 1. Project raw features to embedding space
-        projected = self.linear_projection(raw_packets)  # [batch, 20, 100]
-        
-        # 2. Add positional information
-        projected = self.pos_encoder(projected)  # [batch, 20, 100]
-        
-        # 3. Apply self-attention context
-        behaviour_matrix = self.transformer_encoder(projected)  # [batch, 20, 100]
-        
+        projected = self.linear_projection(raw_packets)        # [batch_size, K, embed_dim]
+        projected = self.pos_encoder(projected)                # [batch_size, K, embed_dim]
+        behaviour_matrix = self.transformer_encoder(projected) # [batch_size, K, embed_dim]
         return behaviour_matrix
 
 # %% [markdown]
-# ### Early Stopping Utility
+# ### Model Definition (`ARTSModel`)
+# 
+# Combines the contextual sequence generator, position-invariant pooling, deep feature encoder, and contrastive projection head into a single end-to-end architecture without any supervised classification head:
+# 
+# * **Forward paths:**
+#   * `forward_contrastive(x)`: Used exclusively during **Phase 2** pre-training; passes flows through the encoder and `projection_head` ($512 \rightarrow 256 \rightarrow 128$) to compute the NT-Xent contrastive loss.
+#   * `forward_encoder(x)`: Used in **Phases 3 and 4** with frozen weights; extracts the $512$-dimensional flow representation $h$ (subsequently L2-normalized by `BenignRegionScorer`) for unsupervised GMM scoring.
 
 # %%
-# Helper class that implements the early stopping utility
-class EarlyStopping:
-
-    # Definition of the initialization method for the EarlyStopping class, which sets the parameters for patience and minimum delta to determine when to stop training based on the monitored metric
-    #
-    # Args:
-    #     patience (int): Epochs to wait after last improvement before stopping
-    #     min_delta (float): Minimum change to qualify as an improvement
-    def __init__(self, patience=5, min_delta=1e-4):
-        self.patience = patience
-        self.min_delta = min_delta
-        self.best_loss = float('inf')
-        self.counter = 0
-        self.best_state = None
-
-
-    # Definition of the step method for the EarlyStopping class, which should be called at the end of each epoch during training to check if the monitored metric has improved sufficiently compared to the best recorded value
-    # and to update the internal state accordingly to determine if training should be stopped based on the patience and minimum delta criteria
-    # 
-    # Returns:
-    #     bool: True if training should stop
-    def step(self, current_loss, model):
-        # Check if any improvement
-        if current_loss < self.best_loss - self.min_delta:
-            # If improvements: Sets all teh new parameters
-            self.best_loss = current_loss
-            self.counter = 0
-            self.best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
-        else:
-            # Otherwise continue with the counter
-            self.counter += 1
-
-        return self.counter >= self.patience
-
-    # Load the best model weights found during training
-    def restore_best(self, model):
-        if self.best_state is not None:
-            model.load_state_dict(self.best_state)
-
-# %% [markdown]
-# ### Model definition
-
-# %%
-# Model Definition 
+# ==============================================================================
+# ARTS MODEL ARCHITECTURE (Behaviour generator + Encoder MLP + Projection Head)
+# ==============================================================================
 class ARTSModel(nn.Module):
+    """
+    End-to-end label-free architecture for encrypted traffic representation learning.
+    Comprises:
+      1. DynamicBehaviourGenerator: Transformer producing [B, K, D] Behaviour Matrices.
+      2. Global Max Pooling + encoder_mlp: Position-invariant aggregation into 512-d embeddings.
+      3. projection_head: 2-layer MLP projecting 512-d embeddings to 128-d for NT-Xent loss
+         (used only during Phase 2 pre-training; no supervised classifier head is included).
+    """
 
-    def __init__(self, projection_dim=PROJECTION_DIM, num_classes=2, behaviour_embed_dim=BEHAVIOUR_EMBED_DIM):
+    def __init__(self, projection_dim=PROJECTION_DIM, behaviour_embed_dim=BEHAVIOUR_EMBED_DIM):
         super(ARTSModel, self).__init__()
 
-        # --- 1. Dynamic Behaviour Generator ---
+        # --- 1. Dynamic behaviour generator ---
         self.behaviour_generator = DynamicBehaviourGenerator(
             input_features=3,
             embed_dim=behaviour_embed_dim,
             num_heads=DYNAMIC_BEHAVIOUR_NUM_HEADS,
             num_layers=DYNAMIC_BEHAVIOUR_NUM_LAYERS,
-            dropout=DYNAMIC_BEHAVIOUR_DROPOUT
+            dropout=DYNAMIC_BEHAVIOUR_DROPOUT,
         )
 
-        # --- 2. Encoder: Position-invariant aggregation ---
+        # --- 2. Deep feature encoder MLP (applied after global max pooling) ---
+        # Accepts pooled [B, behaviour_embed_dim] vectors (no flattening required) and outputs compact 512-d representations (vs. 2048-d in ResNet baselines).
         self.encoder_mlp = nn.Sequential(
-            # No flattening needed - accepts [Batch, 100] from global max pooling
             nn.Linear(behaviour_embed_dim, ENCODER_FEATURE_DIM),
             nn.LayerNorm(ENCODER_FEATURE_DIM),
             nn.ReLU(),
-            nn.Dropout(0.2)
+            nn.Dropout(0.2),
         )
-        
-        # Output feature dimension: 512 (vs. 2048 from traditional ResNet architecture)
         self.feature_dim = ENCODER_FEATURE_DIM
 
-        # --- 3. Projection Head (For Contrastive Learning) ---
+        # --- 3. Contrastive projection head (Phase 2 pre-training only) ---
         self.projection_head = nn.Sequential(
             nn.Linear(self.feature_dim, PROJECTION_HIDDEN),
             nn.ReLU(),
-            nn.Linear(PROJECTION_HIDDEN, projection_dim)
+            nn.Linear(PROJECTION_HIDDEN, projection_dim),
         )
 
-        # --- 4. Classifier Head (For Supervised Learning) ---
-        self.classifier_head = nn.Sequential(
-            nn.Linear(self.feature_dim, CLASSIFIER_HIDDEN),
-            nn.ReLU(),
-            nn.Dropout(0.3),
-            nn.Linear(CLASSIFIER_HIDDEN, num_classes)
-        )
+        # NOTE: No classifier head is defined.
+        # Benign/malicious decisions are produced in Phase 3 by fitting an unsupervised GMM scorer on frozen encoder embeddings.
 
     def forward_encoder(self, raw_packets):
-        behaviour_matrix = self.behaviour_generator(raw_packets)  # Shape: [batch, 20, 100]
-        
-        # GLOBAL MAX POOLING: Select strongest feature regardless of packet origin
-        x, _ = torch.max(behaviour_matrix, dim=1)           # Shape: [batch, 100]
-        
-        # Pass through MLP encoder
-        x = self.encoder_mlp(x)                # Shape: [batch, 512]
+        """
+        Extracts deep flow representations for downstream clustering and inference.
+
+        Args:
+            raw_packets: Normalized flow tensor of shape [batch_size, K, 3].
+        Returns:
+            Tensor of shape [batch_size, ENCODER_FEATURE_DIM] (unnormalized 512-d embeddings).
+        """
+        # Contextual packet embeddings: [batch_size, K, behaviour_embed_dim]
+        behaviour_matrix = self.behaviour_generator(raw_packets)
+
+        # Position-invariant global max pooling across packet positions: [batch_size, behaviour_embed_dim]
+        x, _ = torch.max(behaviour_matrix, dim=1)
+
+        # Deep representation extraction: [batch_size, ENCODER_FEATURE_DIM]
+        x = self.encoder_mlp(x)
         return x
 
     def forward_contrastive(self, x):
+        """
+        Computes contrastive projections for NT-Xent pre-training (Phase 2).
+
+        Args:
+            x: Normalized flow tensor of shape [batch_size, K, 3].
+        Returns:
+            Projection tensor of shape [batch_size, projection_dim] (unnormalized 128-d vectors).
+        """
         h = self.forward_encoder(x)
         z = self.projection_head(h)
         return z
 
-    def forward_classifier(self, x):
-        h = self.forward_encoder(x)
-        logits = self.classifier_head(h)
-        return logits
-
 # %% [markdown]
-# ### Focal Loss implementation
+# ### CPU/GPU Pipeline Optimization: Multiprocessing Workers & Cyclic Sampling
+# 
+# To keep GPU training and inference throughput high without exhausting host RAM or VRAM, raw flow preprocessing is decoupled from model execution:
+# - **Chunked inference & Scoring (Phases 3–4):** Flows are normalized on CPU in bounded chunks (`batch_size=16384`) and transferred to GPU in batches, avoiding full-dataset materialization.
+# - **Synchronous per-epoch pre-computation (Phase 2):** At the start of each contrastive pre-training epoch, `CyclicFlowSampler` draws a fixed budget of flows without replacement (reshuffling once the pool is exhausted), and a `multiprocessing.Pool` computes both original and augmented normalized tensors in parallel on CPU before GPU forward/backward passes.
+# - **Per-worker isolation (`init_worker`):** Initializes process-local references (`worker_shared_stats`, `worker_handshake_pool`, `worker_benign_pool`) and reseeds both `numpy` and `random` per worker PID so forked Linux processes do not generate identical stochastic augmentations.
 
 # %%
-# Focal loss class for handling class imbalance during fine-tuning, especially in few-shot scenarios where the number of malicious samples is limited compared to benign samples
-# It focuses training on hard examples and down-weights easy examples, which can help improve performance when there is a significant class imbalance
-class FocalLoss(nn.Module):
+# ==============================================================================
+# MULTIPROCESSING WORKER STATE & CYCLIC FLOW SAMPLER
+# ==============================================================================
 
-    # Initialization function
-    #   It sets alpha (class weighting factor), gamma (focusing parameter), and reduction method for the loss output
-    def __init__(self, alpha=None, gamma=FOCAL_LOSS_GAMMA, reduction="mean"):
-        super().__init__()
-        self.alpha = alpha
-        self.gamma = gamma
-        self.reduction = reduction
-
-    # Forward function to compute focal loss given model's logits and true targets
-    def forward(self, logits, targets):
-        log_probs = F.log_softmax(logits, dim=1)                                                                                # Compute log probabilities from logits using softmax for numerical stability
-        log_pt = log_probs.gather(1, targets.unsqueeze(1)).squeeze(1)                                                           # Gather log probabilities corresponding to the true class labels for each sample in the batch resulting in a tensor of shape (Batch,) where each element is the log probability of the true class for that sample
-        pt = torch.exp(log_pt)                                                                                                  # Convert log probabilities back to probabilities for true class labels by exponentiating the gathered log probabilities, resulting in a tensor of shape (Batch,) where each element is the probability of the true class for that sample
-
-        # Management of the alpha weighting factor for class imbalance: If alpha is provided, it is used to weight the loss for each class based on the true labels, otherwise a default weight of 1.0 is used for all samples
-        if self.alpha is not None:
-            alpha_t = self.alpha[targets]
-        else:
-            alpha_t = 1.0
-
-        # Focal loss computation by using the formula FL(pt) = -alpha_t * (1 - pt)^gamma * log(pt)
-        loss = -alpha_t * ((1.0 - pt) ** self.gamma) * log_pt
-
-        # Management of the reduction method
-        if self.reduction == "mean":
-            return loss.mean()                                                                                                  # Return the mean of the loss across the batch if reduction is set to "mean"
-        if self.reduction == "sum":
-            return loss.sum()                                                                                                   # Return the sum of the loss across the batch if reduction is set to "sum"
-        return loss
-
-# Contrastive loss function
-# Calculates NT-Xent loss (Contrastive Loss) for a batch of positive pairs
-# 
-# Args:
-#     z_i: Projections of original samples (Batch, Proj_Dim)
-#     z_j: Projections of augmented samples (Batch, Proj_Dim)
-#     temperature: Temperature scaling parameter (tau)
-def contrastive_loss(z_i, z_j, TEMPERATURE=TEMPERATURE):
-    batch_size = z_i.shape[0]                                                                                                   # Obtainement of the batch size from the projection of the original samples
-    
-    # Concatenation: [Original_1, ..., Original_N, Aug_1, ..., Aug_N]
-    # Shape: (2*Batch, Proj_Dim)
-    z = torch.cat([z_i, z_j], dim=0)
-    z = F.normalize(z, dim=1)                                                                                                   # Embedding normalization for Cosine Similarity
-    sim_matrix = torch.mm(z, z.T)                                                                                               # Similarity matrix computation (2N x 2N)
-    sim_matrix = torch.exp(sim_matrix / TEMPERATURE)                                                                            # Exponentiation divided by temperature
-    
-    # Creation of the mask that remove self-similarity (diagonal)
-    diag_mask = torch.eye(sim_matrix.size(0), dtype=torch.bool, device=sim_matrix.device)
-    sim_matrix = sim_matrix.masked_fill(diag_mask, 0)
-    
-    # Computation of the sums for denominator (sum over all k != i)
-    # shape: (2*Batch)
-    denom = torch.sum(sim_matrix, dim=1)
-    
-    # Numerator: exp(sim(s_i, s'_i) / tau)
-    # Are needed specific pairs: 
-    #  - For index i (original): Positive pair at index i + batch_size
-    #  - For index i + batch_size (augmented): Positive pair at index i
-    
-    pos_sim_1 = torch.diag(torch.mm(z[:batch_size], z[batch_size:].T)) # sim(orig, aug)
-    pos_sim_2 = torch.diag(torch.mm(z[batch_size:], z[:batch_size].T)) # sim(aug, orig)
-    
-    numerator_1 = torch.exp(pos_sim_1 / TEMPERATURE)
-    numerator_2 = torch.exp(pos_sim_2 / TEMPERATURE)
-    
-    numerators = torch.cat([numerator_1, numerator_2], dim=0)                                                                   # Numerators concatenation to match 2*Batch structure
-    
-    loss = -torch.log(numerators / denom)                                                                                       # Log Probability
-    
-    return torch.mean(loss)                                                                                                     # Batch mean
-
-# %% [markdown]
-# ### GPU Optimization: Pre-computation of Normalized Raw Features
-# 
-# - Normalizing raw features is a computationally intensive step, especially for large datasets.
-# - During few-shot, all flows are normalized once and kept as a float32 tensor of shape (N, K, 3) on CPU, then moved to GPU for training and inference.
-# - During contrastive pre-training, original and augmented views are recomputed synchronously at the start of each epoch (multiprocessing), so no double-buffer is needed.
-
-# %%
+# Process-local globals populated once per worker via `init_worker`
 worker_shared_stats = None
-worker_handshake_pool = None # Per-worker globals populated by init_worker
+worker_handshake_pool = None
 worker_benign_pool = None
+
 
 def init_worker(shared_stats, handshake_pool=None, benign_pool=None):
     """
-    Initialization function executed ONCE per worker when it is born.
-    Populates the worker's global variables.
+    Worker initializer executed once when each multiprocessing child spawns.
+    Binds shared read-only statistics/donor pools to process-local globals and reseeds both `numpy` and `random` RNGs with a PID-unique entropy seed.
     """
     global worker_shared_stats, worker_handshake_pool, worker_benign_pool
     worker_shared_stats = shared_stats
     worker_handshake_pool = handshake_pool
     worker_benign_pool = benign_pool
 
+    # Critical under Linux `fork`: reseed every worker independently to prevent
+    # duplicate stochastic augmentations across parallel processes
+    seed = (os.getpid() ^ int.from_bytes(os.urandom(4), "little")) & 0xFFFFFFFF
+    np.random.seed(seed)
+    random.seed(seed)
+
 
 class CyclicFlowSampler:
     """
-    Deterministic sampler that cycles through a pool without replacement until
-    the pool is exhausted, then reshuffles and starts reusing flows.
+    Deterministic sampler that draws flows without replacement until the pool is exhausted, then reshuffles and wraps around seamlessly.
     """
 
     def __init__(self, flows, seed=42):
+        """
+        Args:
+            flows (Sequence): Source flow collection to sample from.
+            seed (int): Local RNG seed for reproducible epoch ordering.
+        """
         self.flows = list(flows)
         self.rng = random.Random(seed)
         self._order = []
@@ -788,11 +712,20 @@ class CyclicFlowSampler:
         self._reshuffle()
 
     def _reshuffle(self):
+        """Creates a fresh shuffled permutation of the flow pool and resets the cursor."""
         self._order = list(self.flows)
         self.rng.shuffle(self._order)
         self._cursor = 0
 
     def sample(self, count):
+        """
+        Draws `count` flows across one or more full shuffled passes over the pool.
+
+        Args:
+            count (int): Number of flows to draw.
+        Returns:
+            list: Sampled flows of length `count` (or empty list if pool is empty).
+        """
         if count <= 0 or not self.flows:
             return []
 
@@ -808,398 +741,1322 @@ class CyclicFlowSampler:
         return sampled
 
 # %% [markdown]
-# ### Raw normalized features pre-computation
+# ### Feature Normalization & Parallel Pre-computation (Phase 1)
+# 
+# Transforms raw packet sequences into fixed-size, standardized tensors of shape `(N, K, 3)` ready for the Transformer encoder:
+# - **Log-transform & Z-score statistics (`build_normalization_stats`):** Applies $\log(1 + x)$ to packet `length` and `iat` across all packets in the unlabeled `training_pool` to compress heavy-tailed distributions, computing global mean and standard deviation without class labels.
+# - **Per-flow standardization & Padding (`normalize_flow_features`):** Truncates or zero-pads each flow to the first $K = 20$ packets, standardizes `length` and `iat` via Z-score, and preserves raw packet `direction` ($\pm 1$).
+# - **Parallel CPU pre-computation (`precompute_normalized_flows`):** Distributes flow normalization across `MAX_CPU_WORKERS` using `multiprocessing.Pool`, passing `normalization_stats` once per worker at startup to avoid per-task serialization overhead.
 
 # %%
+# ==============================================================================
+# PHASE 1: LOG-Z-SCORE FEATURE NORMALIZATION & PARALLEL PRE-COMPUTATION
+# ==============================================================================
+
 def build_normalization_stats(background_flows):
+    """
+    Computes global log-transformed mean and standard deviation for packet length and inter-arrival time (IAT) over an unlabeled background flow collection.
+
+    Args:
+        background_flows (Sequence[list[dict]]): Unlabeled flows (typically `training_pool`).
+
+    Returns:
+        dict: Dictionary containing `'mean_len'`, `'std_len'`, `'mean_iat'`, and `'std_iat'`.
+    """
     all_lengths = []
     all_iats = []
-    
+
     for flow in background_flows:
         for pkt in flow:
-            # APPLY LOGARITHM to handle the heavy-tail distribution
+            # Apply log(1 + x) to compress heavy-tailed length and IAT distributions
             all_lengths.append(np.log1p(pkt['length']))
             all_iats.append(np.log1p(pkt['iat']))
-            
+
     stats = {
         'mean_len': np.mean(all_lengths) if all_lengths else 0,
         'std_len': np.std(all_lengths) if all_lengths else 1,
         'mean_iat': np.mean(all_iats) if all_iats else 0,
-        'std_iat': np.std(all_iats) if all_iats else 1
+        'std_iat': np.std(all_iats) if all_iats else 1,
     }
     return stats
 
-def normalize_flow_features(flow, stats, K=20):
+
+def normalize_flow_features(flow, stats, K=K):
+    """
+    Normalizes a single raw packet flow into a fixed-size (K, 3) feature array.
+    Truncates flows longer than K packets and zero-pads shorter flows.
+
+    Args:
+        flow (list[dict]): Sequence of packet dicts with `'length'`, `'iat'`, `'direction'`.
+        stats (dict): Pre-computed log-mean and log-std statistics.
+        K (int): Number of initial packets retained per flow (default: K = 20).
+
+    Returns:
+        np.ndarray: Array of shape (K, 3) with columns [z_log_length, z_log_iat, direction].
+    """
     normalized_flow = []
     for i in range(K):
         if i < len(flow):
             pkt = flow[i]
-            # Z-score normalization ON LOGARITHMIC VALUES
+            # Z-score standardization on log1p-transformed length and IAT
             log_l = np.log1p(pkt['length'])
             log_t = np.log1p(pkt['iat'])
-            
+
             l_norm = (log_l - stats['mean_len']) / (stats['std_len'] + 1e-9)
             t_norm = (log_t - stats['mean_iat']) / (stats['std_iat'] + 1e-9)
             d_norm = pkt['direction']
             normalized_flow.append([l_norm, t_norm, d_norm])
         else:
+            # Zero-pad flows shorter than K packets
             normalized_flow.append([0.0, 0.0, 0.0])
-            
+
     return np.array(normalized_flow)
 
-# Definition of the worker function used by multiprocessing.Pool to normalize raw packet features for a single flow
+
 def normalize_worker(flow):
+    """Multiprocessing worker wrapper normalizing a single flow using `worker_shared_stats`."""
     return normalize_flow_features(flow, worker_shared_stats, K=K)
 
 
-# Pre-computes normalized raw features for all flows in parallel using all available CPU cores
-# On Linux the pool is forked, so the statistics are inherited by each worker without being pickled/unpickled for every task
-#    
-# Args:
-#  - flows: List of raw traffic flows
-#  - normalization_stats: Dictionary with mean/std for length and IAT
-#  - label: Optional label for progress printing
-# Returns:
-#  - torch.Tensor of shape (N, K, 3) with dtype float32
-#    Dimension meanings: N=number of flows, K=20 packets, 3=features (length, iat, direction)
 def precompute_normalized_flows(flows, normalization_stats, label=""):
+    """
+    Pre-computes normalized raw feature tensors for a list of flows in parallel across all available CPU workers.
 
-    n = len(flows)                                                                                                                  # Number of flows to be processed
-    n_jobs = MAX_CPU_WORKERS                                                                                                        # Number of CPU cores available
-    chunksize = max(1, n // (n_jobs * 4))                                                                                           # Chunksize for efficient load balancing
+    Args:
+        flows (Sequence[list[dict]]): Raw traffic flows to normalize.
+        normalization_stats (dict): Dictionary with log-mean/std for length and IAT.
+        label (str, optional): Descriptive tag printed in progress logs.
+
+    Returns:
+        torch.Tensor: Float32 tensor of shape (N, K, 3) where N = len(flows),
+                      K = 20 packets, and 3 = [length, iat, direction].
+    """
+    n = len(flows)
+    n_jobs = MAX_CPU_WORKERS
+    chunksize = max(1, n // (n_jobs * 4))
     print(f"Pre-computing {n} normalized flows{' (' + label + ')' if label else ''} using {n_jobs} CPU cores")
 
-    # Parallel normalization using multiprocessing Pool
+    # Distribute normalization across CPU workers; `initargs` serializes
+    # `normalization_stats` once per worker process rather than on every task.
     with multiprocessing.Pool(
-        processes=n_jobs, 
-        initializer=init_worker,     # Initialize each worker with normalization statistics
-        initargs=(normalization_stats,),  # Pass statistics to each worker
-        maxtasksperchild=200
+        processes=n_jobs,
+        initializer=init_worker,
+        initargs=(normalization_stats,),
+        maxtasksperchild=200,
     ) as pool:
         normalized_flows = pool.map(normalize_worker, flows, chunksize=chunksize)
 
-    tensor = torch.from_numpy(np.array(normalized_flows)).float()                                                                 # Convert list to tensor with shape (N, K, 3)
+    tensor = torch.from_numpy(np.array(normalized_flows)).float()
     print(f"  Done. Tensor shape: {tensor.shape}, Size: {tensor.nbytes / 1e6:.1f} MB")
     return tensor
 
 # %% [markdown]
-# ### Flow-level obfuscation strategies for robustness evaluation
-# - 5 obfuscation strategies that cover the most common evasion techniques used by C2 malware to evade detection
-# - Obfuscation is applied at the RAW TRAFFIC FLOW level BEFORE normalization, preserving the raw sequence structure
+# ### TLS 1.3 Protocol Helpers (shared: Phase 1 / 2 / 4)
 # 
-# Proposed obfuscation strategies:
-# 1. **Insertion of Dummy Packets (IDP)**: Randomly inserts dummy packets into the flow to disrupt the original packet sequence and timing patterns
-# 2. **Alteration of Packet Rate (APR)**: Modifies the inter-arrival times of packets to mimic benign traffic patterns
-# 3. **Insertion of Noise into the Packets (INP)**: Perturbation of packet lengths and inter-arrival times to introduce noise into the flow
-# 4. **Insertion of Benign Packets (IBP)**: Replaces a fraction of the packets with packets drawn from benign donor flows
-# 5. **Handshake Padding Obfuscation (HPO)**: Morphs the first handshake packets to match a target legitimate handshake profile, applied before Behaviour Matrix construction
-# 
+# Low-level utilities used by both the flow-level obfuscation strategies and the donor-pool builders to parse and manipulate RFC 8446 / RFC 7685 TLS 1.3 records safely:
+# - **Handshake boundary detection (`find_tls13_handshake_end`, `has_completed_tls13_handshake`):** Locate the end of the cleartext handshake (after `Client Finished`) and detect whether the handshake completed.
+# - **Immutable-record protection (`is_immutable_record`):** Guards `ClientHello`, `ChangeCipherSpec` and `close_notify` records from being altered.
+# - **Record (de)coalescing & splitting (`_coalesce_handshake_records`, `split_tls13_record_multi`, `merge_consecutive_tls13_records`, `_sample_realistic_ch_length`):** Split, merge and re-size encrypted records within the valid TLS 1.3 record-length bounds.
 
 # %%
-
-# Flow-level Inserting Dummy Packets (IDP)
-#   Inserts dummy packets into the raw traffic flow with probability q
-#   Applied BEFORE Behaviour Matrix construction to preserve embedding semantics
-def obfuscate_flow_idp(flow, q=IDP_Q):
-    augmented = []
-    for pkt in flow:
-        if np.random.random() < q:
-            # Create context-aware dummy packet (fake ACK or data fragment)
-            dummy_type = np.random.choice(['fake_ack', 'fake_fragment'])
-            
-            if dummy_type == 'fake_ack':
-                dummy = {
-                    'length': np.random.uniform(40, 100),
-                    'direction': pkt['direction'] * -1,
-                    'iat': np.random.uniform(0.0001, 0.005)
-                }
-            else:
-                dummy = {
-                    'length': np.random.uniform(100, 1200),
-                    'direction': pkt['direction'],
-                    'iat': np.random.uniform(0.01, 0.05)
-                }
-            augmented.append(dummy)
-            
-        augmented.append(pkt.copy())
-    return augmented
-
-
-# Flow-level Altered Packet Rate (APR)
-#   Modifies the IAT of each packet by a random factor in [factor_min, factor_max]
-#   Default [0.5, 1.5] (up to +/-50%) to match ARTS configuration
-#   Applied BEFORE Behaviour Matrix construction
-def obfuscate_flow_apr(flow, factor_min=APR_FACTOR_MIN, factor_max=APR_FACTOR_MAX):
-    augmented = []
-    for pkt in flow:
-        pkt_copy = pkt.copy()
-        # Modification of the IAT by a random factor between factor_min and factor_max to simulate altered packet rates
-        factor = np.random.uniform(factor_min, factor_max)
-        pkt_copy['iat'] = pkt_copy['iat'] * factor
-        augmented.append(pkt_copy)                                                                                              # Append the modified packet to the augmented flow
-    return augmented
-
-
-# Flow-level Inserting Noise into each Packet (INP)
-#  Perturbs packet length and IAT (not direction) with probability p
-#  Applied BEFORE Behaviour Matrix construction
-def obfuscate_flow_inp(flow, p=INP_P):
-    augmented = []
-    for pkt in flow:
-        pkt_copy = pkt.copy()
-        if np.random.random() < p:
-            pkt_copy['length'] = max(0, pkt_copy['length'] + np.random.uniform(-50, 50))                                        # Noise modifies byte content -> affects packet length
-            pkt_copy['iat'] = max(0, pkt_copy['iat'] + np.random.uniform(-0.01, 0.01))                                          # Noise also perturbs inter-arrival time
-        augmented.append(pkt_copy)
-    return augmented
-
-
-# Flow-level Inserting Benign Packets (IBP)
-#  Inserts packets sampled from benign traffic into the malicious flow with probability p_b.
-#  Paper: "inserting benign traffic packets into the malicious traffic to mislead detection"
-#  Applied BEFORE Behaviour Matrix construction
-def obfuscate_flow_ibp(flow, benign_pool, p_b=IBP_PB):
-    augmented = []
-    for pkt in flow:
-        if np.random.random() < p_b and benign_pool:
-            donor_flow = random.choice(benign_pool)                                                                             # Random selection of a donor flow from the benign pool
-            if donor_flow:
-                benign_pkt = random.choice(donor_flow).copy()                                                                   # Random choiche of a packet from the donor flow to be inserted into the malicious flow
-                augmented.append(benign_pkt)                                                                                    # Append the benign packet to the augmented flow
-        augmented.append(pkt.copy())                                                                                            # Append a copy of the original packet to the augmented flow to avoid modifying the original flow   
-    return augmented
-
-# Flow-level Obfuscation of Handshake Padding (OHP)
-#   Morphs the first handshake packets to match a target legitimate handshake profile
-#   Applied BEFORE Behaviour Matrix construction
-def obfuscate_flow_handshake_padding(flow, handshake_pool, handshake_limit=HANDSHAKE_LIMIT):
-    augmented = []
-
-    # Select target legitimate handshake profile as reference for morphing
-    target_profile = random.choice(handshake_pool) if handshake_pool else None
-
+# ==============================================================================
+# 1. TLS 1.3 HANDSHAKE PARSING & RECORD MANIPULATION HELPERS
+# ==============================================================================
+def find_tls13_handshake_end(flow, fallback_limit=HANDSHAKE_LIMIT):
+    """
+    Finds the inclusive packet index of 'Client Finished' in a TLS 1.3 flow:
+    the first encrypted C2S record (>= 18B) occurring after ServerHello and at least one encrypted S2C record (>= 18B). Avoids false positives on HelloRetryRequest + second ClientHello sequences.
+    """
+    seen_server_hello = False
+    seen_s2c_encrypted = False
     for i, pkt in enumerate(flow):
-        pkt_copy = pkt.copy()
-        # Apply padding masking only to first handshake packets
-        if i < handshake_limit and target_profile and i < len(target_profile):
-            target_len = target_profile[i]
-            if pkt_copy['length'] < target_len:
-                pkt_copy['length'] = target_len
-        augmented.append(pkt_copy)
+        if i == 0:
+            continue
+        if pkt['length'] == TLS13_CCS_LEN:
+            continue
+        if pkt['direction'] == -1:
+            if not seen_server_hello:
+                seen_server_hello = True
+            elif pkt['length'] >= TLS13_MIN_HS_ENC_LEN:
+                seen_s2c_encrypted = True
+        elif seen_server_hello and seen_s2c_encrypted and pkt['direction'] == 1 and pkt['length'] >= TLS13_MIN_HS_ENC_LEN:
+            return i
+    return min(len(flow) - 1, fallback_limit - 1)
 
-    return augmented
+
+def has_completed_tls13_handshake(flow, hs_end):
+    """Verifies that `hs_end` corresponds to a valid encrypted C2S Client Finished post-S2C."""
+    if not flow or hs_end <= 0 or hs_end >= len(flow):
+        return False
+    cf = flow[hs_end]
+    if cf['direction'] != 1 or cf['length'] < TLS13_MIN_HS_ENC_LEN:
+        return False
+    return any(p['direction'] == -1 and p['length'] >= TLS13_MIN_HS_ENC_LEN for p in flow[1:hs_end])
+
+
+def is_immutable_record(pkt, idx, hs_end):
+    """
+    Returns True if a TLS 1.3 record must not be padded or split:
+      - ClientHello (idx == 0)
+      - ChangeCipherSpec (length == 1)
+      - Close Notify alert (length == 19)
+      - Any record smaller than the minimum 17B AEAD wrapper
+    """
+    if idx == 0:
+        return True
+    if pkt['length'] == TLS13_CCS_LEN or pkt['length'] < TLS13_MIN_ENC_LEN or pkt['length'] == TLS13_CLOSE_NOTIFY:
+        return True
+    return False
+
+
+def _sample_realistic_ch_length(current_len):
+    """
+    Samples a valid RFC 7685 ClientHello padded length:
+      - Enforces delta == 0 or delta >= 4 (minimum 4B header of padding extension 0x0015)
+      - Never exceeds 2^14 = 16384B (max single TLSPlaintext record size, RFC 8446 § 5.1)
+    """
+    mode = np.random.choice(['boringssl_512', 'extended_mss', 'pq_ech'], p=[0.45, 0.35, 0.20])
+    if mode == 'boringssl_512':
+        target = 512
+    elif mode == 'extended_mss':
+        target = int(np.random.randint(513, 1456))
+    else:
+        target = int(np.random.randint(1545, 2146))
+
+    if target <= current_len:
+        return current_len
+    if target - current_len < 4:
+        target = current_len + 4
+    return min(16384, target)
+
+
+def _coalesce_handshake_records(records, max_len=TLS13_MAX_ENC_LEN):
+    """
+    Coalesces consecutive same-direction encrypted handshake records (RFC 8446 § 5.1), reclaiming 17B of AEAD overhead per merged record without exceeding 16401B.
+    """
+    if len(records) <= 1:
+        return [r.copy() for r in records]
+
+    merged = [records[0].copy()]
+    for nxt in records[1:]:
+        cur = merged[-1]
+        net_hs_payload = max(1, nxt['length'] - TLS13_OVERHEAD)
+        if cur['length'] + net_hs_payload <= max_len:
+            cur['length'] = int(cur['length'] + net_hs_payload)
+        else:
+            merged.append(nxt.copy())
+    return merged
+
+
+def split_tls13_record_multi(pkt, max_parts=4, exact_parts=None):
+    """
+    Splits an encrypted TLS 1.3 record into N RFC 8446 § 5.4 compliant fragments:
+      - Each fragment carries at least 1B inner payload + 17B AEAD overhead (>= 18B)
+      - Requires source record >= 64B to avoid splitting padding-dominated records
+    """
+    if pkt['length'] < 64:
+        return [pkt.copy()]
+
+    hs_payload_len = pkt['length'] - TLS13_OVERHEAD
+    max_possible = min(max_parts, hs_payload_len // 16)
+    if max_possible < 2:
+        return [pkt.copy()]
+
+    if exact_parts is not None:
+        n_parts = int(np.clip(exact_parts, 2, max_possible))
+    else:
+        n_parts = int(np.random.randint(2, max_possible + 1))
+
+    cuts = sorted(random.sample(range(1, hs_payload_len), n_parts - 1))
+    boundaries = [0] + cuts + [hs_payload_len]
+
+    fragments = []
+    for idx in range(len(boundaries) - 1):
+        frag_payload = boundaries[idx + 1] - boundaries[idx]
+        frag_iat = pkt['iat'] if idx == 0 else (
+            0.0 if np.random.random() < 0.75 else float(np.random.uniform(0.0001, 0.0015))
+        )
+        fragments.append({
+            'length': int(min(TLS13_MAX_ENC_LEN, frag_payload + TLS13_OVERHEAD)),
+            'direction': pkt['direction'],
+            'iat': frag_iat
+        })
+    return fragments
+
+
+def merge_consecutive_tls13_records(flow, hs_end, merge_prob=0.45):
+    """
+    Post-handshake Record Coalescing (RFC 8446 § 5.1):
+      - Merges only consecutive same-direction Application Data records (>= 32B and after hs_end + 2) so distinct ContentTypes (NewSessionTicket/KeyUpdate 0x16 vs. AppData 0x17) are not mixed.
+      - Respects directional half-closure after close_notify (RFC 8446 § 6.1) and the 16401B cap.
+    """
+    if not has_completed_tls13_handshake(flow, hs_end) or len(flow) <= hs_end + 2:
+        return [p.copy() for p in flow]
+
+    result = [p.copy() for p in flow[:hs_end + 1]]
+    closed_dirs = set()
+    i = hs_end + 1
+    while i < len(flow):
+        curr = flow[i].copy()
+        if curr['length'] == TLS13_CLOSE_NOTIFY:
+            closed_dirs.add(curr['direction'])
+
+        can_merge_curr = (
+            i >= hs_end + 3
+            and curr['direction'] not in closed_dirs
+            and not is_immutable_record(curr, i, hs_end)
+            and curr['length'] >= 32
+        )
+
+        if (
+            can_merge_curr
+            and i + 1 < len(flow)
+            and flow[i + 1]['direction'] == curr['direction']
+            and not is_immutable_record(flow[i + 1], i + 1, hs_end)
+            and flow[i + 1]['length'] >= 32
+            and (curr['length'] + flow[i + 1]['length'] - TLS13_OVERHEAD) <= TLS13_MAX_ENC_LEN
+            and np.random.random() < merge_prob
+        ):
+            nxt = flow[i + 1]
+            curr['length'] = int(curr['length'] + nxt['length'] - TLS13_OVERHEAD)
+            if np.random.random() < 0.5:
+                curr['iat'] = float(curr['iat'] + nxt['iat'])
+            result.append(curr)
+            i += 2
+        else:
+            result.append(curr)
+            i += 1
+    return result
 
 # %% [markdown]
-# ### C2-Aware Traffic Augmentation Strategy
-# Simulation of C2 malware evasion techniques through traffic augmentation, obtained by combining Traffic Morphing with Intelligent Dummy Packet Insertion
-# It applies a specific obfuscation that combines:
-# - Handshake Morphing: Matches handshake packet sizes to benign profiles
-# - Intelligent Dummy Insertion: Context-aware fake packets in data phase
-# - Jitter Application: Random inter-arrival time modification
+# ### Donor Pool Builders (shared: Phase 1 / 2 / 4)
+# 
+# Extracts realistic donor material from the unlabeled `training_pool` (never from labels) to drive stochastic augmentation and attacker simulation:
+# - **`build_benign_pool`:** Samples post-handshake data-zone packet sequences (record length >= 17B, excluding `ClientHello`, `ChangeCipherSpec` and `close_notify`) used by the `IBP` benign-packet insertion strategy.
+# - **`build_benign_handshake_pool`:** Extracts per-flow encrypted S2C handshake record-length profiles used by `HPO` handshake morphing.
+# - Consumed by Phase 2 (`worker_handshake_pool` / `worker_benign_pool`) and by the Phase 4 robustness benchmark.
 
 # %%
-# C2-Aware Traffic Augmentation: Simulates C2 traffic obfuscation by combining Traffic Morphing with intelligent dummy packet insertion
-#
-# Args:
-#     flow: Raw traffic flow as list of packet dictionaries with keys: length, iat, direction
-#     k: Number of packets to process (default K=20)
-#     handshake_limit: Number of handshake packets to apply morphing (default 8)
-#
-# Returns:
-#     Augmented traffic flow with morphing and dummy packets applied
+def build_benign_pool(background_traffic, num_samples=100):
+    """
+    Extracts post-handshake packet sequences (Data Zone, after Client Finished) with record length >= 17B for use in the IBP obfuscation strategy, avoiding in-stream injection of ClientHello, ChangeCipherSpec (1B), or close_notify (19B).
 
-def c2_aware_augmentation_k20(flow, k=K, handshake_limit=HANDSHAKE_LIMIT):
-    augmented = []
-    
-    # Select target benign handshake profile for Traffic Morphing
-    target_profile = None
-    if worker_handshake_pool:
-        target_profile = random.choice(worker_handshake_pool)
-    
-    for i, pkt in enumerate(flow):
-        if i >= k: 
-            break
-            
+    Args:
+        background_traffic (Sequence[list[dict]]): Source flow collection.
+        num_samples (int): Maximum number of donor subsequences to extract (default: 100).
+
+    Returns:
+        list[list[dict]]: List of contiguous post-handshake packet slices (up to 8 packets each).
+    """
+    benign_pool = []
+    sampled_flows = random.sample(background_traffic, k=min(num_samples * 2, len(background_traffic)))
+
+    for flow in sampled_flows:
+        if len(flow) < 4:
+            continue
+        hs_end = find_tls13_handshake_end(flow)
+        app_data_records = [
+            pkt.copy() for pkt in flow[hs_end + 1:]
+            if pkt['length'] >= TLS13_MIN_ENC_LEN and pkt['length'] != TLS13_CLOSE_NOTIFY
+        ]
+        if len(app_data_records) > 0:
+            start_idx = np.random.randint(0, max(1, len(app_data_records) - 8))
+            end_idx = min(len(app_data_records), start_idx + 8)
+            benign_pool.append(app_data_records[start_idx:end_idx])
+            if len(benign_pool) >= num_samples:
+                break
+
+    return benign_pool
+
+
+def build_benign_handshake_pool(benign_flows, handshake_limit=HANDSHAKE_LIMIT):
+    """
+    Extracts record length sequences of encrypted S2C handshake records (EncryptedExtensions, Certificate, CertificateVerify, Server Finished) from TLS 1.3 flows for use in HPO handshake morphing.
+
+    Args:
+        benign_flows (Sequence[list[dict]]): Source flow collection.
+        handshake_limit (int): Fallback packet index when Client Finished is not detected.
+
+    Returns:
+        list[list[int]]: Per-flow lists of encrypted S2C handshake record lengths (bytes).
+    """
+    pool = []
+    for flow in benign_flows:
+        if len(flow) < 4:
+            continue
+        hs_end = find_tls13_handshake_end(flow, fallback_limit=handshake_limit)
+        s2c_seen = 0
+        s2c_enc_lengths = []
+        for i in range(1, hs_end + 1):
+            if flow[i]['direction'] == -1:
+                s2c_seen += 1
+                # Exclude the first S2C record (cleartext ServerHello) and CCS records (1B)
+                if s2c_seen > 1 and flow[i]['length'] >= TLS13_MIN_ENC_LEN:
+                    s2c_enc_lengths.append(int(flow[i]['length']))
+        if s2c_enc_lengths:
+            pool.append(s2c_enc_lengths)
+    return pool
+
+
+# %% [markdown]
+# ### Flow-Level Obfuscation Strategies (Phase 2 Augmentation & Phase 4 Robustness)
+# 
+# Implements **6 TLS 1.3 protocol-compliant (RFC 8446 / RFC 7685) obfuscation strategies** applied at the **raw packet flow level before normalization**, preserving record-level structural validity:
+# 
+# * **Protocol-aware guardrails:** Dedicated helpers dynamically locate the end of the TLS 1.3 handshake (`Client Finished`), enforce encrypted record size bounds (`17B` minimum AEAD overhead up to `16,401B` max record length), protect immutable records (`ClientHello`, `ChangeCipherSpec`, `close_notify`), and prevent post-`close_notify` injections in closed directions.
+# * **Implemented obfuscation strategies:**
+#   1. **Insertion of Dummy Packets (`IDP` - `obfuscate_flow_idp`):** Injects post-handshake `NewSessionTicket` records (S2C) and context-aware dummy bursts (`keepalive_pingpong`, `mtu_decoy_burst`, or `coalesced_noise`) with probability `IDP_Q = 0.45`.
+#   2. **Alteration of Packet Rate (`APR` - `obfuscate_flow_apr`):** Reshapes inter-arrival times across three traffic regimes (`bimodal_web`, `heavy_log_jitter`, `de_and_re_coalesce`) using scaling factors in `[APR_FACTOR_MIN, APR_FACTOR_MAX]` (`[0.05, 12.0]`) while avoiding zero RTTs on direction reversals.
+#   3. **Insertion of Noise into Packets (`INP` - `obfuscate_flow_inp`):** Applies TLS 1.3 inner-plaintext zero-padding (`bucket_align`, `mtu_or_jumbo`, or `heavy_random`) and multiplicative/additive IAT jitter to post-handshake records with probability `INP_P = 0.75`.
+#   4. **Insertion of Benign Packets (`IBP` - `obfuscate_flow_ibp`):** Inserts bursts of 1–3 post-handshake records sampled from legitimate benign donor flows before existing data packets with probability `IBP_PB = 0.45` (without replacing original records).
+#   5. **Handshake Padding & Morphing (`HPO` - `obfuscate_flow_handshake_padding`):** Pads `ClientHello` (RFC 7685) and `Client Finished`, morphs/splits/coalesces encrypted S2C handshake records against benign handshake profiles, toggles `ChangeCipherSpec`, and emits post-handshake chaff.
+#   6. **Full combined obfuscation (`Full_Combined` - `obfuscate_flow_combined`):** Sequentially chains `HPO`, post-handshake record coalescing, `NewSessionTicket` injection, budgeted `IBP`/`IDP`/record-splitting in the data zone (preserving real payload slots within the $K=20$ window), `INP`, and `APR`.
+
+# %%
+# ==============================================================================
+# 2. FLOW-LEVEL OBFUSCATION STRATEGIES (6 RFC 8446 / RFC 7685 Compliant Strategies)
+# ==============================================================================
+def obfuscate_flow_idp(flow, q=IDP_Q, nst_prob=0.5):
+    """
+    Strategy 1 - IDP (Inserting Dummy Records), RFC 8446 Compliant:
+      - Injects post-handshake NewSessionTicket records (S2C) only after a confirmed Client Finished.
+      - Inserts keepalive ping-pong, MTU decoy bursts, or coalesced noise in the data zone.
+      - Never injects records in a direction after it has sent close_notify (RFC 8446 § 6.1).
+    """
+    if not flow:
+        return []
+    hs_end = find_tls13_handshake_end(flow)
+    if not has_completed_tls13_handshake(flow, hs_end):
+        return [pkt.copy() for pkt in flow]
+
+    augmented = [pkt.copy() for pkt in flow[:hs_end + 1]]
+
+    if np.random.random() < nst_prob:
+        n_tickets = int(np.random.randint(1, 3))
+        for t_idx in range(n_tickets):
+            augmented.append({
+                'length': int(np.random.randint(180, 320)),
+                'direction': -1,
+                'iat': float(np.random.uniform(0.0005, 0.015)) if t_idx == 0 else 0.0
+            })
+
+    closed_dirs = set()
+    for pkt in flow[hs_end + 1:]:
         pkt_copy = pkt.copy()
-        
-        # --- HANDSHAKE ZONE (First packets) - TRAFFIC MORPHING ---
-        # Morph C2 handshake to match legitimate profile sizes
-        if i < handshake_limit:
-            if target_profile and i < len(target_profile):
-                target_len = target_profile[i]
-                # C2 attacker can only ADD padding to reach target size
-                # If their packet is already larger than target, leave unchanged
-                if pkt_copy['length'] < target_len:
-                    pkt_copy['length'] = target_len
-            else:
-                # Fallback if no profiles available: random padding
-                pkt_copy['length'] = min(1500, pkt_copy['length'] + np.random.uniform(0, 1000))
-                
-            augmented.append(pkt_copy)
-            
-        # --- DATA ZONE (C2 Payload) - INTELLIGENT DUMMY INSERTION ---
-        # Insert context-aware fake packets to blend with benign traffic
-        else:
-            if np.random.random() < IDP_Q:
-                # Choose dummy type to mimic benign patterns
-                dummy_type = np.random.choice(['fake_ack', 'fake_fragment'])
-                
-                if dummy_type == 'fake_ack':
-                    # Disguised as TCP/TLS Acknowledgment packet
+        is_cn = (pkt_copy['length'] == TLS13_CLOSE_NOTIFY)
+
+        if not is_cn and np.random.random() < q:
+            burst_len = int(np.random.choice([1, 2, 3], p=[0.45, 0.35, 0.20]))
+            mode = np.random.choice(['keepalive_pingpong', 'mtu_decoy_burst', 'coalesced_noise'])
+
+            for b in range(burst_len):
+                if mode == 'keepalive_pingpong':
+                    target_dir = pkt_copy['direction'] * (-1 if b % 2 == 0 else 1)
+                    if target_dir in closed_dirs:
+                        continue
+                    d_iat = float(np.random.uniform(0.0002, 0.008))
                     dummy = {
-                        'length': np.random.uniform(40, 100),         # Very small
-                        'direction': pkt_copy['direction'] * -1,      # Opposite direction
-                        'iat': np.random.uniform(0.0001, 0.005)       # Almost instantaneous
+                        'length': int(np.random.randint(TLS13_MIN_ENC_LEN, 90)),
+                        'direction': target_dir,
+                        'iat': d_iat
+                    }
+                    if pkt_copy['iat'] > d_iat:
+                        pkt_copy['iat'] = max(0.0001, pkt_copy['iat'] - d_iat)
+
+                elif mode == 'mtu_decoy_burst':
+                    if pkt_copy['direction'] in closed_dirs:
+                        continue
+                    dummy = {
+                        'length': int(np.random.randint(1100, 4096)),
+                        'direction': pkt_copy['direction'],
+                        'iat': float(np.random.uniform(0.001, 0.025)) if b == 0 else 0.0
+                    }
+
+                else:  # coalesced_noise
+                    if pkt_copy['direction'] in closed_dirs:
+                        continue
+                    dummy = {
+                        'length': int(np.random.randint(64, 1400)),
+                        'direction': pkt_copy['direction'],
+                        'iat': pkt_copy['iat'] if b == 0 else 0.0
+                    }
+                    pkt_copy['iat'] = 0.0
+
+                augmented.append(dummy)
+
+        if is_cn:
+            closed_dirs.add(pkt_copy['direction'])
+        augmented.append(pkt_copy)
+    return augmented
+
+
+def obfuscate_flow_apr(flow, factor_min=APR_FACTOR_MIN, factor_max=APR_FACTOR_MAX):
+    """
+    Strategy 2 - APR (Altered Packet Rate), Multi-Regime Timing Shaping:
+      - Perturbs inter-arrival times under one of three regimes ('bimodal_web', 'heavy_log_jitter', or 'de_and_re_coalesce') using [factor_min, factor_max].
+      - Ensures non-zero RTT delays (iat > 0) across direction reversals.
+    """
+    if not flow:
+        return []
+    augmented = []
+    hs_end = find_tls13_handshake_end(flow)
+    regime = np.random.choice(['bimodal_web', 'heavy_log_jitter', 'de_and_re_coalesce'])
+
+    for i, pkt in enumerate(flow):
+        pkt_copy = pkt.copy()
+        if i == 0:
+            pkt_copy['iat'] = 0.0
+        elif i <= hs_end:
+            if pkt_copy['iat'] > 0.0:
+                pkt_copy['iat'] = pkt_copy['iat'] * float(np.random.uniform(0.2, 4.0))
+        else:
+            prev_dir = augmented[-1]['direction'] if augmented else pkt_copy['direction']
+            dir_changed = (pkt_copy['direction'] != prev_dir)
+
+            if regime == 'bimodal_web':
+                if dir_changed and np.random.random() < 0.65:
+                    pkt_copy['iat'] = float(np.random.uniform(0.08, 1.8))
+                elif dir_changed:
+                    pkt_copy['iat'] = float(np.random.uniform(0.0002, 0.008))
+                else:
+                    pkt_copy['iat'] = 0.0 if np.random.random() < 0.4 else float(np.random.uniform(0.0001, 0.004))
+
+            elif regime == 'heavy_log_jitter':
+                if pkt_copy['iat'] > 0.0:
+                    log_factor = float(np.exp(np.random.uniform(np.log(factor_min), np.log(factor_max))))
+                    additive_spike = float(np.random.exponential(0.15)) if np.random.random() < 0.35 else 0.0
+                    pkt_copy['iat'] = max(1e-5, pkt_copy['iat'] * log_factor + additive_spike)
+                elif np.random.random() < 0.35 or dir_changed:
+                    pkt_copy['iat'] = float(np.random.uniform(0.001, 0.025))
+
+            else:  # de_and_re_coalesce
+                if pkt_copy['iat'] == 0.0 and (np.random.random() < 0.5 or dir_changed):
+                    pkt_copy['iat'] = float(np.random.uniform(0.002, 0.05))
+                elif pkt_copy['iat'] > 0.0 and not dir_changed and np.random.random() < 0.5:
+                    pkt_copy['iat'] = 0.0
+                elif pkt_copy['iat'] > 0.0:
+                    pkt_copy['iat'] = pkt_copy['iat'] * float(np.random.uniform(factor_min, factor_max))
+
+        augmented.append(pkt_copy)
+    return augmented
+
+
+def obfuscate_flow_inp(flow, p=INP_P):
+    """
+    Strategy 3 - INP (TLS 1.3 Inner Plaintext Zero-Padding & IAT Noise):
+      - Pads post-handshake mutable records up to TLS13_MAX_ENC_LEN (16401B, RFC 8446 § 5.4) using 'bucket_align', 'mtu_or_jumbo', or 'heavy_random' strategies, plus IAT jitter.
+    """
+    if not flow:
+        return []
+    hs_end = find_tls13_handshake_end(flow)
+    augmented = []
+    pad_strategy = np.random.choice(['bucket_align', 'mtu_or_jumbo', 'heavy_random'])
+
+    for i, pkt in enumerate(flow):
+        pkt_copy = pkt.copy()
+        if i > hs_end and not is_immutable_record(pkt_copy, i, hs_end):
+            if np.random.random() < p:
+                curr_len = pkt_copy['length']
+
+                if pad_strategy == 'bucket_align':
+                    larger_buckets = [b for b in BENIGN_SIZE_BUCKETS if b > curr_len + 64]
+                    if larger_buckets:
+                        target = int(random.choice(larger_buckets[:3]))
+                        jitter_b = int(np.random.randint(-15, 32))
+                        pkt_copy['length'] = int(min(TLS13_MAX_ENC_LEN, max(curr_len, target + jitter_b)))
+                    else:
+                        pkt_copy['length'] = int(min(TLS13_MAX_ENC_LEN, curr_len + int(np.random.randint(256, 2048))))
+
+                elif pad_strategy == 'mtu_or_jumbo':
+                    if curr_len < 1300 and np.random.random() < 0.7:
+                        pkt_copy['length'] = int(np.random.randint(1340, 1461))
+                    else:
+                        pkt_copy['length'] = int(min(TLS13_MAX_ENC_LEN, curr_len + int(np.random.randint(1024, 6000))))
+
+                else:  # heavy_random
+                    pad_bytes = int(np.random.randint(200, 3500))
+                    pkt_copy['length'] = int(min(TLS13_MAX_ENC_LEN, curr_len + pad_bytes))
+
+                if pkt_copy['iat'] > 0.0:
+                    jitter = float(np.exp(np.random.uniform(np.log(0.25), np.log(4.0))))
+                    micro_noise = float(np.random.uniform(0.0, 0.04))
+                    pkt_copy['iat'] = max(1e-5, pkt_copy['iat'] * jitter + micro_noise)
+
+        augmented.append(pkt_copy)
+    return augmented
+
+
+def obfuscate_flow_ibp(flow, benign_pool, p_b=IBP_PB, burst_min=1, burst_max=3):
+    """
+    Strategy 4 - IBP (Inserting Benign Packets), RFC 8446 Compliant:
+      - Injects bursts of 1–3 post-handshake records sampled from `benign_pool` before existing data records (without replacing them), respecting close_notify.
+    """
+    if not flow or not benign_pool:
+        return [pkt.copy() for pkt in flow]
+
+    hs_end = find_tls13_handshake_end(flow)
+    if not has_completed_tls13_handshake(flow, hs_end):
+        return [pkt.copy() for pkt in flow]
+
+    augmented = [pkt.copy() for pkt in flow[:hs_end + 1]]
+    closed_dirs = set()
+
+    for pkt in flow[hs_end + 1:]:
+        pkt_copy = pkt.copy()
+        is_cn = (pkt_copy['length'] == TLS13_CLOSE_NOTIFY)
+
+        if not is_cn and np.random.random() < p_b:
+            donor_seq = random.choice(benign_pool)
+            if donor_seq:
+                burst_size = min(len(donor_seq), int(np.random.randint(burst_min, burst_max + 1)))
+                start_idx = int(np.random.randint(0, max(1, len(donor_seq) - burst_size + 1)))
+                for b_idx, b_pkt in enumerate(donor_seq[start_idx:start_idx + burst_size]):
+                    if b_pkt['direction'] in closed_dirs:
+                        continue
+                    benign_copy = b_pkt.copy()
+                    benign_copy['length'] = int(np.clip(benign_copy['length'], TLS13_MIN_ENC_LEN, TLS13_MAX_ENC_LEN))
+                    if b_idx == 0 and benign_copy['iat'] <= 0.0:
+                        benign_copy['iat'] = float(np.random.uniform(0.001, 0.025))
+                    augmented.append(benign_copy)
+
+        if is_cn:
+            closed_dirs.add(pkt_copy['direction'])
+        augmented.append(pkt_copy)
+    return augmented
+
+
+def obfuscate_flow_handshake_padding(
+    flow,
+    handshake_pool,
+    handshake_limit=HANDSHAKE_LIMIT,
+    ch_pad_prob=0.5,
+    cf_pad_prob=0.6,
+    s2c_morph_prob=0.65,
+    coalesce_prob=0.40,
+    ccs_toggle_prob=0.30,
+    post_hs_chaff_prob=0.45,
+):
+    """
+    Strategy 5 - HPO (Handshake Padding, Flight Coalescing/Splitting, CCS Toggle & Post-HS Chaff), 100% compliant with RFC 8446 and RFC 7685.
+    """
+    if not flow:
+        return []
+
+    target_profile = random.choice(handshake_pool) if handshake_pool else None
+    hs_end = find_tls13_handshake_end(flow, fallback_limit=handshake_limit)
+    augmented = [pkt.copy() for pkt in flow]
+
+    # Verify explicitly that `hs_end` is a valid encrypted C2S Client Finished
+    has_valid_cf = (
+        0 < hs_end < len(augmented)
+        and augmented[hs_end]['direction'] == 1
+        and augmented[hs_end]['length'] >= TLS13_MIN_HS_ENC_LEN
+    )
+
+    # 1. ClientHello padding extension (RFC 7685 § 3: delta == 0 or >= 4, max 16384B)
+    if augmented[0]['direction'] == 1 and np.random.random() < ch_pad_prob:
+        augmented[0]['length'] = int(_sample_realistic_ch_length(augmented[0]['length']))
+
+    # 2. Client Finished record padding (RFC 8446 § 5.4: max 16401B)
+    if has_valid_cf and np.random.random() < cf_pad_prob:
+        augmented[hs_end]['length'] = int(min(
+            TLS13_MAX_ENC_LEN,
+            augmented[hs_end]['length'] + int(np.random.randint(64, 900))
+        ))
+
+    # Locate cleartext ServerHello (first S2C), existing CCS records, and encrypted S2C handshake records
+    s2c_cleartext_idx = None
+    s2c_enc_indices = []
+    has_any_c2s_ccs = False
+    has_any_s2c_ccs = False
+
+    for i in range(1, min(hs_end + 1, len(augmented))):
+        pkt = augmented[i]
+        if pkt['length'] == TLS13_CCS_LEN:
+            if pkt['direction'] == 1:
+                has_any_c2s_ccs = True
+            elif pkt['direction'] == -1:
+                has_any_s2c_ccs = True
+            continue
+
+        if pkt['direction'] == -1:
+            if s2c_cleartext_idx is None:
+                s2c_cleartext_idx = i
+            elif pkt['length'] >= TLS13_MIN_HS_ENC_LEN:
+                s2c_enc_indices.append(i)
+
+    # 3. Reshape encrypted S2C handshake flight (only records >= 18B; never 0-byte AppData before Client Finished)
+    morphed_s2c = []
+    unmatched_prof_lengths = []
+
+    if s2c_enc_indices:
+        s2c_records = [augmented[idx].copy() for idx in s2c_enc_indices]
+
+        if target_profile:
+            if len(s2c_records) > 1 and len(target_profile) < len(s2c_records) and np.random.random() < coalesce_prob:
+                s2c_records = _coalesce_handshake_records(s2c_records)
+
+            prof_cursor = 0
+            max_s2c_records = max(len(s2c_records), K - 6)
+
+            for idx_r, rec in enumerate(s2c_records):
+                remaining_prof = len(target_profile) - prof_cursor
+                remaining_src = len(s2c_records) - idx_r
+                room_left = max_s2c_records - (len(morphed_s2c) + remaining_src - 1)
+
+                if (
+                    remaining_prof > remaining_src
+                    and room_left > 1
+                    and rec['length'] >= 64
+                    and np.random.random() < s2c_morph_prob
+                ):
+                    desired_parts = min(remaining_prof - remaining_src + 1, room_left, 4)
+                    frags = split_tls13_record_multi(rec, max_parts=desired_parts, exact_parts=desired_parts)
+                else:
+                    frags = [rec.copy()]
+
+                for f_pkt in frags:
+                    if prof_cursor < len(target_profile):
+                        t_len = int(target_profile[prof_cursor])
+                        if f_pkt['length'] < t_len:
+                            f_pkt['length'] = int(min(TLS13_MAX_ENC_LEN, t_len))
+                        prof_cursor += 1
+                    morphed_s2c.append(f_pkt)
+
+            # Any remaining target profile lengths are emitted AFTER Client Finished as AppData chaff
+            if prof_cursor < len(target_profile):
+                unmatched_prof_lengths = [int(x) for x in target_profile[prof_cursor:]]
+        else:
+            for rec in s2c_records:
+                r_mod = rec.copy()
+                if np.random.random() < s2c_morph_prob:
+                    r_mod['length'] = int(min(TLS13_MAX_ENC_LEN, r_mod['length'] + int(np.random.randint(128, 2048))))
+                morphed_s2c.append(r_mod)
+
+    # Reconstruct flow with single-CCS toggles and post-Finished chaff
+    new_flow = []
+    enc_set = set(s2c_enc_indices)
+    s2c_inserted = False
+
+    for i, pkt in enumerate(augmented):
+        # Toggle single C2S CCS right after ClientHello (only if no C2S CCS already exists)
+        if i == 0:
+            new_flow.append(pkt.copy())
+            if has_valid_cf and not has_any_c2s_ccs and np.random.random() < ccs_toggle_prob:
+                new_flow.append({
+                    'length': TLS13_CCS_LEN,
+                    'direction': 1,
+                    'iat': 0.0 if np.random.random() < 0.85 else float(np.random.uniform(0.0001, 0.001))
+                })
+            continue
+
+        # Toggle single S2C CCS right after ServerHello (only if no S2C CCS already exists)
+        if i == s2c_cleartext_idx:
+            new_flow.append(pkt.copy())
+            if has_valid_cf and not has_any_s2c_ccs and np.random.random() < ccs_toggle_prob:
+                new_flow.append({
+                    'length': TLS13_CCS_LEN,
+                    'direction': -1,
+                    'iat': 0.0 if np.random.random() < 0.85 else float(np.random.uniform(0.0001, 0.001))
+                })
+            continue
+
+        # Optional removal of existing handshake CCS (always valid in TLS 1.3, RFC 8446 App. D.4)
+        if pkt['length'] == TLS13_CCS_LEN and i <= hs_end and np.random.random() < ccs_toggle_prob:
+            continue
+
+        if i in enc_set:
+            if not s2c_inserted:
+                new_flow.extend(morphed_s2c)
+                s2c_inserted = True
+        else:
+            new_flow.append(pkt.copy())
+
+            # 4. Only AFTER confirmed Client Finished: zero-payload Application Data chaff (RFC 8446 § 5.4)
+            if has_valid_cf and i == hs_end:
+                # 4a. Post-Finished C2S chaff
+                if len(new_flow) < K - 2 and np.random.random() < post_hs_chaff_prob:
+                    new_flow.append({
+                        'length': int(np.random.randint(TLS13_MIN_ENC_LEN, 320)),
+                        'direction': 1,
+                        'iat': 0.0 if np.random.random() < 0.75 else float(np.random.uniform(0.0001, 0.002))
+                    })
+                # 4b. Post-Finished S2C chaff (NewSessionTicket / 0-byte AppData, RFC 8446 § 4.6.1 & § 5.4)
+                for extra_len in unmatched_prof_lengths:
+                    if len(new_flow) >= K - 1:
+                        break
+                    if np.random.random() < post_hs_chaff_prob:
+                        new_flow.append({
+                            'length': int(np.clip(extra_len, TLS13_MIN_ENC_LEN, TLS13_MAX_ENC_LEN)),
+                            'direction': -1,
+                            'iat': float(np.random.uniform(0.0002, 0.005))
+                        })
+
+    return new_flow
+
+
+def obfuscate_flow_combined(flow, benign_pool=None, handshake_pool=None):
+    """
+    Strategy 6 - Full Combined Obfuscation (Evaluation Scenario 7), 100% TLS 1.3 Compliant:
+      - Chains HPO, post-handshake record coalescing, NewSessionTicket injection, budget-capped IBP/IDP/record-splitting (preserving real application records within K=20), global INP length padding, and APR timing shaping.
+    """
+    if not flow:
+        return []
+
+    # 1. HPO (strong but non-saturating probabilities)
+    aug = obfuscate_flow_handshake_padding(
+        flow, handshake_pool, handshake_limit=HANDSHAKE_LIMIT,
+        ch_pad_prob=0.70, cf_pad_prob=0.70, s2c_morph_prob=0.70,
+        coalesce_prob=0.45, ccs_toggle_prob=0.35, post_hs_chaff_prob=0.45
+    )
+    hs_end = find_tls13_handshake_end(aug, fallback_limit=HANDSHAKE_LIMIT)
+
+    if not has_completed_tls13_handshake(aug, hs_end):
+        return obfuscate_flow_apr(aug, factor_min=APR_FACTOR_MIN, factor_max=APR_FACTOR_MAX)[:K]
+
+    if np.random.random() < 0.45:
+        aug = merge_consecutive_tls13_records(aug, hs_end, merge_prob=0.45)
+        hs_end = find_tls13_handshake_end(aug, fallback_limit=HANDSHAKE_LIMIT)
+
+    combined_stream = [pkt.copy() for pkt in aug[:hs_end + 1]]
+
+    # 2. Post-handshake NewSessionTicket (only if sufficient room remains within K)
+    if len(combined_stream) <= K - 5 and np.random.random() < 0.45:
+        combined_stream.append({
+            'length': int(np.random.randint(180, 340)),
+            'direction': -1,
+            'iat': float(np.random.uniform(0.0005, 0.015))
+        })
+
+    # 3. Data Zone: budgeted IBP + IDP + record splitting
+    closed_dirs = set()
+    injected_count = 0
+    max_data_injections = 5  # Prevent dummy/benign bursts from crowding out all K=20 slots
+
+    for pkt in aug[hs_end + 1:]:
+        if len(combined_stream) >= K + 2:
+            break
+
+        pkt_copy = pkt.copy()
+        is_close_notify = (pkt_copy['length'] == TLS13_CLOSE_NOTIFY)
+
+        if not is_close_notify and injected_count < max_data_injections and np.random.random() < 0.45:
+            if benign_pool and np.random.random() < 0.50:
+                donor_seq = random.choice(benign_pool)
+                if donor_seq:
+                    burst_size = min(len(donor_seq), int(np.random.randint(1, 3)))
+                    start_idx = int(np.random.randint(0, max(1, len(donor_seq) - burst_size + 1)))
+                    for b_idx, b_pkt in enumerate(donor_seq[start_idx:start_idx + burst_size]):
+                        if b_pkt['direction'] in closed_dirs or injected_count >= max_data_injections:
+                            continue
+                        b_copy = b_pkt.copy()
+                        b_copy['length'] = int(np.clip(b_copy['length'], TLS13_MIN_ENC_LEN, TLS13_MAX_ENC_LEN))
+                        if b_idx == 0 and b_copy['iat'] <= 0.0:
+                            b_copy['iat'] = float(np.random.uniform(0.001, 0.02))
+                        combined_stream.append(b_copy)
+                        injected_count += 1
+            else:
+                if np.random.random() < 0.5:
+                    target_dir = pkt_copy['direction'] * -1
+                    if target_dir not in closed_dirs:
+                        combined_stream.append({
+                            'length': int(np.random.randint(TLS13_MIN_ENC_LEN, 110)),
+                            'direction': target_dir,
+                            'iat': float(np.random.uniform(0.0002, 0.006))
+                        })
+                        injected_count += 1
+                elif pkt_copy['direction'] not in closed_dirs:
+                    combined_stream.append({
+                        'length': int(np.random.randint(300, 1420)),
+                        'direction': pkt_copy['direction'],
+                        'iat': float(np.random.uniform(0.001, 0.025))
+                    })
+                    injected_count += 1
+
+        if is_close_notify:
+            closed_dirs.add(pkt_copy['direction'])
+
+        if not is_close_notify and pkt_copy['length'] >= 64 and np.random.random() < 0.35:
+            frags = split_tls13_record_multi(pkt_copy, max_parts=2)
+            combined_stream.extend(frags)
+        else:
+            combined_stream.append(pkt_copy)
+
+    # 4. Global length padding (INP) and timing shaping (APR)
+    combined_stream = obfuscate_flow_inp(combined_stream, p=0.65)
+    combined_stream = obfuscate_flow_apr(
+        combined_stream,
+        factor_min=APR_FACTOR_MIN,
+        factor_max=APR_FACTOR_MAX
+    )
+
+    return combined_stream[:K]
+
+# %% [markdown]
+# ### C2-Aware Traffic Augmentation Strategy (Phase 2 Contrastive Pre-Training)
+# 
+# Generates protocol-compliant positive views (`c2_aware_augmentation_k20`) for self-supervised contrastive learning in **Phase 2** by simulating realistic TLS 1.3 evasion techniques (RFC 8446 / RFC 7685) at the raw packet flow level:
+# 
+# - **Intensity scaling (`scale`):** Modulates all transformation probabilities and timing ranges according to the per-batch activation intensity (`AUG_PROB_MIN`–`AUG_PROB_MAX`), preventing over-invariance on clean traffic.
+# - **Window budget preservation:** Caps dummy insertions (`max_data_dummies = max(2, K // 4)`) and gates `NewSessionTicket` injection so that at least ~75% of the $K = 20$ observation window remains available for genuine flow records.
+# - **Multi-stage augmentation pipeline:**
+#   1. **Handshake morphing (`HPO`):** Applies moderate `ClientHello` / `Client Finished` padding, S2C handshake morphing against `worker_handshake_pool`, `ChangeCipherSpec` toggling, and post-handshake chaff (falling back to timing-only `APR` if the handshake is incomplete).
+#   2. **Post-handshake record shaping:** Optionally coalesces consecutive same-direction Application Data records and injects a synthetic S2C `NewSessionTicket`.
+#   3. **Budgeted dummy burst injection:** Inserts 1–2 bidirectional or same-direction dummy records in the data zone while respecting directional `close_notify` half-closures.
+#   4. **Multi-scale IAT jitter & Structural record perturbation:** Applies log-uniform timing jitter (enforcing positive RTT delays on direction reversals) alongside either multi-fragment record splitting (`split_tls13_record_multi`) or RFC 8446 bucket/random padding.
+
+# %%
+# ==============================================================================
+# C2-AWARE TRAFFIC AUGMENTATION (Phase 2 Contrastive Pre-Training)
+# ==============================================================================
+def c2_aware_augmentation_k20(flow, k=K, handshake_limit=HANDSHAKE_LIMIT, scale=1.0):
+    """
+    TLS 1.3 compliant (RFC 8446 / RFC 7685) C2-aware traffic augmentation calibrated for Phase 2 contrastive pre-training:
+      - Scales HPO and data-zone perturbation probabilities by `scale` to avoid over-invariance on unmodified traffic.
+      - Reserves ~75% of the K=20 packet window for genuine flow records.
+      - Strictly respects handshake completion state and directional `close_notify` closures.
+
+    Args:
+        flow (list[dict]): Raw packet sequence of a single traffic flow. 
+        k (int): Maximum number of packets retained in the output window (default: K = 20).
+        handshake_limit (int): Fallback packet index when Client Finished is not detected.
+        scale (float): Activation intensity multiplier clipped to [0.05, 1.0].
+
+    Returns:
+        list[dict]: Augmented raw packet sequence truncated to at most `k` records.
+    """
+    if not flow:
+        return []
+
+    scale = float(np.clip(scale, 0.05, 1.0))
+
+    # 1. Handshake morphing (HPO) with moderate, scale-modulated probabilities (safely handles an empty `worker_handshake_pool`)
+    if np.random.random() < scale:
+        morphed_flow = obfuscate_flow_handshake_padding(
+            flow,
+            worker_handshake_pool,
+            handshake_limit=handshake_limit,
+            ch_pad_prob=0.50 * scale,
+            cf_pad_prob=0.60 * scale,
+            s2c_morph_prob=0.65 * scale,
+            coalesce_prob=0.35 * scale,
+            ccs_toggle_prob=0.25 * scale,
+            post_hs_chaff_prob=0.30 * scale,
+        )
+    else:
+        morphed_flow = [pkt.copy() for pkt in flow]
+
+    hs_end = find_tls13_handshake_end(morphed_flow, fallback_limit=handshake_limit)
+
+    # If the handshake is incomplete (truncated capture or HelloRetryRequest), restrict to timing jitter
+    if not has_completed_tls13_handshake(morphed_flow, hs_end):
+        return obfuscate_flow_apr(
+            morphed_flow,
+            factor_min=1.0 - scale * (1.0 - APR_FACTOR_MIN),
+            factor_max=1.0 + scale * (APR_FACTOR_MAX - 1.0),
+        )[:k]
+
+    # 2. Post-handshake Record Coalescing (homogeneous Application Data only, scaled)
+    if np.random.random() < (0.35 * scale):
+        morphed_flow = merge_consecutive_tls13_records(morphed_flow, hs_end, merge_prob=0.50 * scale)
+        hs_end = find_tls13_handshake_end(morphed_flow, fallback_limit=handshake_limit)
+
+    augmented = [pkt.copy() for pkt in morphed_flow[:hs_end + 1]]
+
+    # 3. Optional post-handshake NewSessionTicket (S2C) when ample room remains in window `k`
+    if len(augmented) <= k - 6 and np.random.random() < (0.35 * scale):
+        augmented.append({
+            'length': int(np.random.randint(180, 350)),
+            'direction': -1,
+            'iat': float(np.random.uniform(0.0005, 0.015))
+        })
+
+    # Scale data-zone perturbation parameters by `scale`
+    eff_idp_q = IDP_Q * scale
+    eff_apr_min = 1.0 - scale * (1.0 - APR_FACTOR_MIN)
+    eff_apr_max = 1.0 + scale * (APR_FACTOR_MAX - 1.0)
+
+    closed_dirs = set()
+    dummies_inserted = 0
+    max_data_dummies = max(2, k // 4)  # Reserve at least ~75% of window `k` for genuine records
+
+    # 4. DATA ZONE (Post-handshake)
+    for pkt in morphed_flow[hs_end + 1:]:
+        if len(augmented) >= k:
+            break
+
+        pkt_copy = pkt.copy()
+        is_close_notify = (pkt_copy['length'] == TLS13_CLOSE_NOTIFY)
+
+        # 4a. Dummy Burst Injection (respects per-direction close_notify and window budget `k`)
+        if (
+            not is_close_notify
+            and dummies_inserted < max_data_dummies
+            and np.random.random() < eff_idp_q
+        ):
+            n_dummies = int(np.random.choice([1, 2], p=[0.65, 0.35]))
+            for _ in range(n_dummies):
+                if len(augmented) >= k or dummies_inserted >= max_data_dummies:
+                    break
+                if np.random.random() < 0.5:
+                    target_dir = pkt_copy['direction'] * -1
+                    if target_dir in closed_dirs:
+                        continue
+                    d_iat = float(np.random.uniform(0.0002, 0.006))
+                    dummy = {
+                        'length': int(np.random.randint(TLS13_MIN_ENC_LEN, 120)),
+                        'direction': target_dir,
+                        'iat': d_iat
                     }
                 else:
-                    # Disguised as Data Fragment (same sender continues sending)
+                    if pkt_copy['direction'] in closed_dirs:
+                        continue
+                    d_iat = float(np.random.uniform(0.001, 0.03))
                     dummy = {
-                        'length': np.random.uniform(100, 1000),       # Payload-like size
-                        'direction': pkt_copy['direction'],           # Same direction
-                        'iat': np.random.uniform(0.01, 0.05)          # Slight delay
+                        'length': int(np.random.randint(256, 1460)),
+                        'direction': pkt_copy['direction'],
+                        'iat': d_iat
                     }
+                if pkt_copy['iat'] > d_iat:
+                    pkt_copy['iat'] = max(0.0001, pkt_copy['iat'] - d_iat)
                 augmented.append(dummy)
-                
-            # Apply inter-arrival time jitter to original packet
-            jitter_factor = np.random.uniform(APR_FACTOR_MIN, APR_FACTOR_MAX)
-            pkt_copy['iat'] = pkt_copy['iat'] * jitter_factor
-            
+                dummies_inserted += 1
+
+            if len(augmented) >= k:
+                break
+
+        if is_close_notify:
+            closed_dirs.add(pkt_copy['direction'])
+
+        # 4b. Multi-scale IAT jitter (enforces IAT > 0 across direction reversals)
+        prev_dir = augmented[-1]['direction'] if augmented else pkt_copy['direction']
+        dir_changed = (pkt_copy['direction'] != prev_dir)
+        if pkt_copy['iat'] > 0.0:
+            log_jitter = float(np.exp(np.random.uniform(np.log(eff_apr_min), np.log(eff_apr_max))))
+            pkt_copy['iat'] = max(1e-5, pkt_copy['iat'] * log_jitter)
+        elif np.random.random() < (0.25 * scale) or dir_changed:
+            pkt_copy['iat'] = float(np.random.uniform(0.0005, 0.01))
+
+        # 4c. Structural record action: Multi-split (records >= 64B) or RFC 8446 padding
+        if (
+            not is_close_notify
+            and pkt_copy['length'] >= 64
+            and np.random.random() < (0.35 * scale)
+            and len(augmented) + 1 < k
+        ):
+            fragments = split_tls13_record_multi(pkt_copy, max_parts=3)
+            for frag in fragments:
+                if len(augmented) >= k:
+                    break
+                if np.random.random() < (0.40 * scale):
+                    frag['length'] = int(min(TLS13_MAX_ENC_LEN, frag['length'] + int(np.random.randint(32, 512))))
+                augmented.append(frag)
+        else:
+            if not is_close_notify and pkt_copy['length'] >= TLS13_MIN_ENC_LEN and np.random.random() < (0.50 * scale):
+                target_bucket = random.choice(BENIGN_SIZE_BUCKETS)
+                if target_bucket > pkt_copy['length']:
+                    pkt_copy['length'] = int(min(TLS13_MAX_ENC_LEN, target_bucket + int(np.random.randint(0, 64))))
+                else:
+                    pkt_copy['length'] = int(min(TLS13_MAX_ENC_LEN, pkt_copy['length'] + int(np.random.randint(128, 1500))))
             augmented.append(pkt_copy)
-            
-    return augmented
+
+    return augmented[:k]
 
 # %% [markdown]
-# ### Augmented flows pre-computation
-# This phase computes the augmented view of each flow starting from the original one by applying the C2-aware augmentation (traffic morphing + dummy insertion) together with the APR, INP and IBP obfuscation strategies to generate a diverse set of augmented flows for contrastive learning. The augmentation is performed in parallel to ensure efficient processing and to keep the GPU utilized during training.
+# ### Augmented Flows Pre-Computation (Phase 2 Positive Views)
+# 
+# Generates normalized positive views `(N, K, 3)` in parallel on CPU at the start of each Phase 2 contrastive pre-training epoch:
+# 
+# - **Per-batch intensity modulation (`flow_act_probs`):** Scales perturbation probabilities and timing ranges according to each flow's assigned batch activation probability `act_prob` (clipped to `[0.05, 1.0]`).
+# - **Dual-branch stochastic augmentation (`augmented_normalized_worker`):**
+#   - **Branch A (`50%` probability):** Applies `c2_aware_augmentation_k20` scaled by `act_prob`, optionally chained with `INP` length/IAT noise and `IBP` benign packet injection.
+#   - **Branch B (`50%` probability):** Independently samples and composes individual TLS 1.3 modules (`HPO`, `INP`, `APR`, `IDP`, `IBP`) instead of calling `obfuscate_flow_combined` directly, avoiding literal memorization of the Phase 4 **Scenario 7 (`Full_Combined`)** evaluation pipeline. A lightweight `INP` fallback guarantees that at least one transformation is always applied so the augmented view never collapses into an identical copy of the original flow.
+# - **Synchronous parallel execution (`precompute_augmented_normalized_flows`):** Distributes raw-flow augmentation and Log-Z-score normalization across `MAX_CPU_WORKERS` via `multiprocessing.Pool` before feeding the aligned tensors into the GPU training loop.
 
 # %%
-# Definition of the worker function used by multiprocessing.Pool to augment and normalize a single flow
-def augmented_normalized_worker(flow):
-    # 1. Base C2 Augmentation (Morphing + Dummy)
-    aug_flow = c2_aware_augmentation_k20(flow, k=K)
-    
-    # 2. Apply additional stochastic perturbations to immunize model against various obfuscation strategies
-    if np.random.rand() < 0.3:
-        aug_flow = obfuscate_flow_apr(aug_flow)  # Robustness against packet rate alteration
-    if np.random.rand() < 0.3:
-        aug_flow = obfuscate_flow_inp(aug_flow)  # Robustness against noise injection
-    if np.random.rand() < 0.2 and worker_benign_pool:  # Conditional on benign pool availability
-        aug_flow = obfuscate_flow_ibp(aug_flow, worker_benign_pool)  # Robustness against benign packet insertion
-        
-    return normalize_flow_features(aug_flow, worker_shared_stats, K=K)
+# ==============================================================================
+# PHASE 2: PARALLEL AUGMENTED VIEW GENERATION & NORMALIZATION
+# ==============================================================================
+def augmented_normalized_worker(task):
+    """
+    Multiprocessing worker that applies stochastic TLS 1.3 traffic augmentation to a single raw flow and returns its Log-Z-score normalized (K, 3) feature array.
 
-# Pre-compute augmented normalized flows for all flows in parallel.
-# Each flow is independently augmented (stochastic) and then normalized.
-# Called synchronously at the start of each epoch.
-#
-# Args:
-#  - flows: List of raw traffic flows
-#  - normalization_stats: Dictionary with normalization statistics
-#  - label: Label for progress printing
-# Returns:
-#  - torch.Tensor of shape (N, K, 3) with dtype float32
-def precompute_augmented_normalized_flows(flows, normalization_stats, label="augmented"):
-    n = len(flows)                                                                                              # Number of flows to be processed
-    n_jobs = MAX_CPU_WORKERS                                                                                    # Number of CPU cores available
-    chunksize = max(1, n // (n_jobs * 4))                                                                       # Chunksize for load balancing
+    Args:
+        task (tuple[list[dict], float] | list[dict]): Either a `(flow, act_prob)` pair with a batch-specific activation probability, or a raw `flow` (in which case `act_prob` is sampled uniformly from `[AUG_PROB_MIN, AUG_PROB_MAX]`).
+
+    Returns:
+        np.ndarray: Normalized augmented feature array of shape (K, 3).
+    """
+    # Support both a (flow, act_prob) tuple and a standalone flow (fallback)
+    if isinstance(task, tuple):
+        flow, act_prob = task
+    else:
+        flow = task
+        act_prob = float(np.random.uniform(AUG_PROB_MIN, AUG_PROB_MAX))
+
+    act_prob = float(np.clip(act_prob, 0.05, 1.0))
+
+    # Scale perturbation probabilities and timing bounds by the batch activation intensity
+    eff_inp_p = INP_P * act_prob
+    eff_idp_q = IDP_Q * act_prob
+    eff_ibp_pb = IBP_PB * act_prob
+    eff_apr_min = 1.0 - act_prob * (1.0 - APR_FACTOR_MIN)
+    eff_apr_max = 1.0 + act_prob * (APR_FACTOR_MAX - 1.0)
+
+    r = np.random.rand()
+
+    if r < 0.50:
+        # Branch 1: Scale-modulated C2-aware augmentation + optional extra INP/IBP shaping
+        aug_flow = c2_aware_augmentation_k20(flow, k=K, scale=act_prob)
+        if np.random.rand() < (0.5 * act_prob):
+            aug_flow = obfuscate_flow_inp(aug_flow, p=eff_inp_p)
+        if np.random.rand() < (0.4 * act_prob) and worker_benign_pool:
+            aug_flow = obfuscate_flow_ibp(aug_flow, worker_benign_pool, p_b=eff_ibp_pb)
+    else:
+        # Branch 2: Independent stochastic composition of individual obfuscation modules.
+        # NOTE: It is avoided calling `obfuscate_flow_combined()` directly here so that Phase 4 Scenario 7 (Full_Combined) is not memorized verbatim during pre-training.
+        aug_flow = [pkt.copy() for pkt in flow]
+        applied_any = False
+
+        if np.random.rand() < act_prob:
+            aug_flow = obfuscate_flow_handshake_padding(
+                aug_flow,
+                worker_handshake_pool,
+                ch_pad_prob=0.50 * act_prob,
+                cf_pad_prob=0.60 * act_prob,
+                s2c_morph_prob=0.65 * act_prob,
+                coalesce_prob=0.35 * act_prob,
+                ccs_toggle_prob=0.25 * act_prob,
+                post_hs_chaff_prob=0.30 * act_prob,
+            )
+            applied_any = True
+        if np.random.rand() < act_prob:
+            aug_flow = obfuscate_flow_inp(aug_flow, p=eff_inp_p)
+            applied_any = True
+        if np.random.rand() < act_prob:
+            aug_flow = obfuscate_flow_apr(aug_flow, factor_min=eff_apr_min, factor_max=eff_apr_max)
+            applied_any = True
+        if np.random.rand() < (0.6 * act_prob):
+            aug_flow = obfuscate_flow_idp(aug_flow, q=eff_idp_q)
+            applied_any = True
+        if worker_benign_pool and np.random.rand() < (0.5 * act_prob):
+            aug_flow = obfuscate_flow_ibp(aug_flow, worker_benign_pool, p_b=eff_ibp_pb)
+            applied_any = True
+
+        # Guarantee: if no module fired (e.g., at low `act_prob`), apply a light INP perturbation so the augmented view is never identical to the original flow
+        if not applied_any:
+            aug_flow = obfuscate_flow_inp(aug_flow, p=max(0.15, eff_inp_p))
+
+    return normalize_flow_features(aug_flow[:K], worker_shared_stats, K=K)
+
+
+def precompute_augmented_normalized_flows(flows, normalization_stats, label="augmented", flow_act_probs=None):
+    """
+    Pre-computes augmented and normalized feature tensors for all flows in parallel across CPU workers. Called synchronously at the start of each pre-training epoch.
+
+    Args:
+        flows (Sequence[list[dict]]): Raw traffic flows to augment.
+        normalization_stats (dict): Log-mean and log-std normalization statistics.
+        label (str, optional): Descriptive tag printed in progress logs.
+        flow_act_probs (Sequence[float], optional): Per-flow activation probabilities aligned with `flows`.
+
+    Returns:
+        torch.Tensor: Float32 tensor of shape (N, K, 3) containing normalized augmented views.
+    """
+    n = len(flows)
+    n_jobs = MAX_CPU_WORKERS
+    chunksize = max(1, n // (n_jobs * 4))
     print(f"  Pre-computing {n} augmented normalized flows ({label}) using {n_jobs} CPU cores ...")
 
+    # Pair each flow with its assigned batch activation probability when provided
+    if flow_act_probs is not None:
+        tasks = list(zip(flows, flow_act_probs))
+    else:
+        tasks = flows
+
     with multiprocessing.Pool(
-            processes=n_jobs, 
-            initializer=init_worker,                                                                            
-            initargs=(normalization_stats, worker_handshake_pool, worker_benign_pool),                                                                 
-            maxtasksperchild=200
-        ) as pool:
-            augmented_flows = pool.map(augmented_normalized_worker, flows, chunksize=chunksize)                # Parallel augmentation and normalization
+        processes=n_jobs,
+        initializer=init_worker,
+        initargs=(normalization_stats, worker_handshake_pool, worker_benign_pool),
+        maxtasksperchild=200,
+    ) as pool:
+        augmented_flows = pool.map(augmented_normalized_worker, tasks, chunksize=chunksize)
 
-
-    tensor = torch.from_numpy(np.array(augmented_flows)).float()                                                # Convert list to tensor with shape (N, K, 3)
+    tensor = torch.from_numpy(np.array(augmented_flows)).float()
     print(f"  Done ({label}). Shape: {tensor.shape}, Size: {tensor.nbytes / 1e6:.1f} MB")
     return tensor
 
 # %% [markdown]
-# # Few-shot data splitting
-# The logic is to train on $N$ samples and test on the rest (In the paper: Section VI-C)
+# ### Early Stopping Utility
+# 
+# Monitors the average epoch-level NT-Xent training loss during Phase 2 contrastive pre-training to prevent overfitting and unnecessary compute:
+# - **Improvement criterion:** Triggers a reset of the stagnation counter whenever the current epoch loss improves by at least `min_delta` (`current_loss < best_loss - min_delta`).
+# - **CPU weight snapshotting:** Clones the best `model.state_dict()` onto CPU memory to avoid extra GPU VRAM overhead, restoring the optimal weights via `restore_best()` once training stops or reaches `patience` epochs without improvement.
 
 # %%
-# Few-Shot data splitting: Selects N samples per attack class and a fixed number of benign samples for disaligned support (default: 200 benign)
-# Paper Section VI-C: N-shot labeled samples used to train the classifier
-# Args:
-#     labels: List of labels (0=benign, 1+=malicious attack classes)
-#     n: Number of samples per malicious class for few-shot training
-# Returns:
-#     support_idx: Indices for the support set (training)
-#     query_idx: Indices for the query set (evaluation)
+# ==============================================================================
+# EARLY STOPPING & BEST-WEIGHT CHECKPOINTING
+# ==============================================================================
+class EarlyStopping:
+    """
+    Tracks epoch-level training loss, snapshots the best model weights on CPU, and signals when training should halt after `patience` non-improving epochs.
+    """
 
-def get_n_shot_indices(labels, n=10, benign_target=FEWSHOT_SUPPORT_BENIGN_TARGET):
-    support_idx, query_idx = [], []                                                         # Initialization of support and query indices lists
+    def __init__(self, patience=5, min_delta=1e-4):
+        """
+        Args:
+            patience (int): Consecutive epochs without sufficient improvement before stopping.
+            min_delta (float): Minimum loss decrease required to qualify as an improvement.
+        """
+        self.patience = patience
+        self.min_delta = min_delta
+        self.best_loss = float('inf')
+        self.counter = 0
+        self.best_state = None
 
-    class_indices = defaultdict(list)                                                       # Dictionary to hold indices for each class label, where keys are class labels and values are lists of indices corresponding to samples of that class in the input labels list
-    for idx, label in enumerate(labels):
-        class_indices[label].append(idx)                                                    # Populate the class_indices dictionary by iterating through the input labels list and appending the index of each sample to the corresponding list in the dictionary based on its label
+    def step(self, current_loss, model):
+        """
+        Evaluates the current epoch loss and updates internal tracking state.
 
-    for label, indices in class_indices.items():
-        np.random.shuffle(indices)
+        Args:
+            current_loss (float): Average loss for the completed epoch.
+            model (nn.Module): Model whose weights are snapshotted upon improvement.
 
-        # Benign flows management: Disaligned few-shot support with a fixed number of benign samples for a realistic scenario where there are limited benign examples in the support set, while the query set contains the remaining benign samples for evaluation
-        if label == 0:
-            # Disaligned few-shot support: fixed benign target (e.g. 200)
-            n_benign = min(len(indices), benign_target)
-            support_idx.extend(indices[:n_benign])
-            query_idx.extend(indices[n_benign:])
-
-        # Malicious flows management: N-shot per class for the support set, with the remaining samples for the query set to evaluate generalization to unseen samples of the same attack class
+        Returns:
+            bool: True if stagnation counter reached `patience` and training should stop.
+        """
+        if current_loss < self.best_loss - self.min_delta:
+            # Improvement found: update best loss, reset counter, and snapshot weights on CPU
+            self.best_loss = current_loss
+            self.counter = 0
+            self.best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
         else:
-            # Apply Few-Shot logic (n samples per attack class)
-            # Create the query set only if there are enough samples for the support set, otherwise use all samples for support to maximize training data for that class
-            if len(indices) >= n:
-                support_idx.extend(indices[:n])
-                query_idx.extend(indices[n:])
-            else:
-                support_idx.extend(indices)
+            # No sufficient improvement: increment stagnation counter
+            self.counter += 1
 
-    return support_idx, query_idx
+        return self.counter >= self.patience
+
+    def restore_best(self, model):
+        """Restores the best model weights snapshotted during training."""
+        if self.best_state is not None:
+            model.load_state_dict(self.best_state)
 
 # %% [markdown]
-# ### Contrastive Pre-training Function
-# - Performs contrastive pre-training of the encoder using the original and augmented normalized flows to learn representations that are invariant to the applied augmentations, which helps the model learn robust features for traffic flow classification
-# - The function trains the encoder over multiple epochs using a contrastive loss on pairs of (original, augmented) views: it learns to keep the representations of a flow and its augmented version close while pushing apart dissimilar flows in the representation space
+# ### Contrastive Loss (NT-Xent)
+# 
+# Serves as the **sole training objective** during Phase 2 pre-training, operating entirely without class labels:
+# - **Symmetric positive pairs:** Given a batch of $N$ flows, original projections $z_i$ and augmented projections $z'_i$ are L2-normalized and concatenated into $2N$ views. Both directional pairs $(z_i, z'_i)$ and $(z'_i, z_i)$ act as positives, while the remaining $2N - 2$ views in the batch act as negatives.
+# - **Temperature scaling:** Cosine similarities are scaled by $\tau = \text{TEMPERATURE}$ (`0.15`) to sharpen separation between positive pairs and negative distractors.
 
 # %%
-# Phase 1: Encoder Pre-training with unlabeled traffic and augmentation
-#
-# Args:
-#  - unlabeled_flows: List of raw traffic flows (list of packets)
-#  - normalization_stats: Mean/std statistics used to normalize raw flows
-#  - epochs: Maximum number of training epochs
-#  - patience: Early stopping patience (epochs without improvement before stopping)
-#  - precomputed_flows: Optional pre-computed normalized flow tensor to avoid recomputation
-#
-# Correct augmentation pipeline (per paper Algorithm 2):
-#  - Original normalized flows are pre-computed once
-#  - Augmented views are generated per-epoch at the FLOW level (CPU):
-#     flow -> traffic_flow_augmentation() -> normalize_flow_features() -> tensor
-#  - This ensures augmentation happens BEFORE the model sees the data
-#
-# Synchronous per-epoch recomputation (no double-buffer):
-#  - Each epoch samples a new block of flows (recycled sampling) and recomputes the original + augmented normalized views synchronously on CPU before training
-#  - DataLoader with num_workers=0 (all CPU work done before the training step starts)
-#  - Mixed Precision (AMP) for GPU throughput
-def run_contrastive_pretraining_with_recycling(pretrain_benign_pool, pretrain_malicious_pool, normalization_stats, epochs=500, batch_size=256, learning_rate=1e-3, patience=10, benign_epoch_target=PRETRAIN_EPOCH_BENIGN_TARGET, malicious_epoch_target=PRETRAIN_EPOCH_MALICIOUS_TARGET):
-    print(f"--- Phase 1: Unsupervised Contrastive Pre-training with Epoch Recycling (Max Epochs: {epochs}, Patience: {patience}) ---")
+# ==============================================================================
+# CONTRASTIVE LOSS FUNCTION (Symmetric NT-Xent)
+# ==============================================================================
+def contrastive_loss(z_i, z_j, TEMPERATURE=TEMPERATURE):
+    """
+    Computes the symmetric normalized temperature-scaled cross-entropy (NT-Xent) loss over a batch of original and augmented flow projections.
 
-    benign_sampler = CyclicFlowSampler(pretrain_benign_pool, seed=42)
-    malicious_sampler = CyclicFlowSampler(pretrain_malicious_pool, seed=1337)
+    Args:
+        z_i (torch.Tensor): Projections of original flows, shape (N, projection_dim).
+        z_j (torch.Tensor): Projections of augmented flows, shape (N, projection_dim).
+        TEMPERATURE (float): Temperature scaling parameter tau (default: TEMPERATURE).
+
+    Returns:
+        torch.Tensor: Scalar mean NT-Xent loss across all 2N views in the batch.
+    """
+    batch_size = z_i.shape[0]
+
+    # Concatenate original and augmented views: [Orig_1, ..., Orig_N, Aug_1, ..., Aug_N]
+    z = torch.cat([z_i, z_j], dim=0)        # Shape: (2*N, projection_dim)
+    z = F.normalize(z, dim=1)               # L2-normalize rows for cosine similarity
+
+    # Compute temperature-scaled exponential similarity matrix (2N x 2N)
+    sim_matrix = torch.mm(z, z.T)
+    sim_matrix = torch.exp(sim_matrix / TEMPERATURE)
+
+    # Mask out self-similarity along the main diagonal (k != i)
+    diag_mask = torch.eye(sim_matrix.size(0), dtype=torch.bool, device=sim_matrix.device)
+    sim_matrix = sim_matrix.masked_fill(diag_mask, 0)
+
+    # Denominator: sum over all non-self views k != i, shape (2*N,)
+    denom = torch.sum(sim_matrix, dim=1)
+
+    # Numerator: exp(sim(z_i, z'_i) / tau) for both (orig -> aug) and (aug -> orig)
+    pos_sim_1 = torch.diag(torch.mm(z[:batch_size], z[batch_size:].T))  # sim(orig, aug)
+    pos_sim_2 = torch.diag(torch.mm(z[batch_size:], z[:batch_size].T))  # sim(aug, orig)
+
+    numerator_1 = torch.exp(pos_sim_1 / TEMPERATURE)
+    numerator_2 = torch.exp(pos_sim_2 / TEMPERATURE)
+    numerators = torch.cat([numerator_1, numerator_2], dim=0)  # Shape: (2*N,)
+
+    # Mean negative log-likelihood across all 2N positive pairs
+    loss = -torch.log(numerators / denom)
+    return torch.mean(loss)
+
+# %% [markdown]
+# ### Contrastive Pre-Training Function (Phase 2)
+# 
+# Trains `ARTSModel` end-to-end without any class labels on the single contaminated `training_pool` (benign + mixed malicious flows) using symmetric NT-Xent loss:
+# 
+# - **Cyclic epoch sampling (`CyclicFlowSampler`):** Draws `flows_per_epoch = (EPOCH_TOTAL_FLOWS // batch_size) * batch_size` flows per epoch (`12,288` flows across `48` batches by default) without replacement across passes, reshuffling automatically once the pool wraps around.
+# - **Batch-level augmentation scheduling:** Draws a per-batch activation probability from `[AUG_PROB_MIN, AUG_PROB_MAX]` using a deterministic epoch-seeded RNG (`MIX_SEED + epoch * 1000`). Normalized original and augmented views are pre-computed synchronously on CPU, and `DataLoader(..., shuffle=False)` preserves contiguous `batch_size` blocks so each batch matches its assigned augmentation intensity (global ordering is already randomized by `CyclicFlowSampler`).
+# - **AMP training, checkpointing & early stopping:** Optimizes `ARTSModel` via `Adam` and Automatic Mixed Precision (`AMP`), supports mid-run resumption from `ARTS_PRETRAIN_CHECKPOINT`, tracks epoch loss with `EarlyStopping`, and restores the lowest-loss weights upon completion.
+
+# %%
+# ==============================================================================
+# PHASE 2: SELF-SUPERVISED CONTRASTIVE PRE-TRAINING LOOP
+# ==============================================================================
+def run_contrastive_pretraining_with_recycling(
+    training_pool,
+    normalization_stats,
+    epochs=PRETRAIN_MAX_EPOCHS,
+    batch_size=PRETRAIN_BATCH_SIZE,
+    learning_rate=1e-3,
+    patience=10,
+    malicious_id_set=None,
+):
+    """
+    Runs fully unsupervised contrastive pre-training over the single label-free `training_pool` stream using symmetric NT-Xent loss on (original, augmented) views.
+
+    Synchronous per-epoch pipeline:
+      1. Draws `(EPOCH_TOTAL_FLOWS // batch_size) * batch_size` flows from a single `CyclicFlowSampler` and assigns each batch an augmentation activation probability.
+      2. Pre-computes normalized original and augmented tensors in parallel on CPU.
+      3. Trains with `DataLoader(num_workers=0, shuffle=False, drop_last=True)` and Automatic Mixed Precision (AMP) on GPU, saving periodic checkpoints and restoring the best `EarlyStopping` weights at the end.
+
+    Args:
+        training_pool (Sequence[list[dict]]): Unlabeled raw flows (benign + mixed malicious).
+        normalization_stats (dict): Pre-computed log-mean/std statistics for normalization.
+        epochs (int): Maximum number of pre-training epochs (default: PRETRAIN_MAX_EPOCHS).
+        batch_size (int): Mini-batch size (default: PRETRAIN_BATCH_SIZE = 256).
+        learning_rate (float): Learning rate for the Adam optimizer (default: 1e-3).
+        patience (int): Early stopping patience in epochs (default: 10).
+        malicious_id_set (set[int], optional): Object `id()` set of mixed malicious flows, used strictly for per-epoch diagnostic logging and never inside the loss.
+
+    Returns:
+        ARTSModel: Trained model with best early-stopping weights restored.
+    """
+    print(f"--- Phase 2: Fully Unsupervised Contrastive Pre-training with Epoch Recycling (Max Epochs: {epochs}, Patience: {patience}) ---")
+
+    if not training_pool:
+        raise ValueError("run_contrastive_pretraining_with_recycling requires a non-empty training_pool")
+
+    # --- 1. Sampler & Epoch Budget Setup ---
+    # Single cyclic sampler over the entire unlabeled training stream (no labeled/unlabeled split)
+    sampler = CyclicFlowSampler(training_pool, seed=42)
 
     if USE_CUDA:
         torch.backends.cudnn.benchmark = True
 
+    n_batches_target = max(1, EPOCH_TOTAL_FLOWS // batch_size)  # e.g., 12500 // 256 = 48 batches
+    flows_per_epoch = n_batches_target * batch_size             # e.g., 12288 flows used (remainder dropped)
     print(f"Resource config: MAX_CPU_WORKERS={MAX_CPU_WORKERS}")
     print(
-        f"Epoch sampling targets: benign={benign_epoch_target}, malicious={malicious_epoch_target}, "
-        f"total={benign_epoch_target + malicious_epoch_target}"
+        f"Epoch budget: EPOCH_TOTAL_FLOWS={EPOCH_TOTAL_FLOWS}, batch_size={batch_size}, "
+        f"batches={n_batches_target}, flows_used={flows_per_epoch} (drop_last=True)"
     )
+    print(f"Training pool size: {len(training_pool)} flows (no labels passed to the loss)")
 
+    # --- 2. Model, Optimizer, AMP & Checkpoint Resumption ---
     model = ARTSModel().to(DEVICE)
     optimizer = optim.Adam(model.parameters(), lr=learning_rate)
     scaler = torch.amp.GradScaler('cuda', enabled=USE_CUDA)
@@ -1225,33 +2082,62 @@ def run_contrastive_pretraining_with_recycling(pretrain_benign_pool, pretrain_ma
 
     model.train()
 
+    # --- 3. Epoch Training Loop ---
     for epoch in range(start_epoch, epochs):
-        epoch_benign_flows = benign_sampler.sample(benign_epoch_target)
-        epoch_malicious_flows = malicious_sampler.sample(malicious_epoch_target)
-        epoch_flows = epoch_benign_flows + epoch_malicious_flows
-
-        if len(epoch_benign_flows) < benign_epoch_target or len(epoch_malicious_flows) < malicious_epoch_target:
+        # Sample all flows for the epoch at once so CPU workers can normalize/augment
+        # the full epoch in a single multiprocessing pool pass
+        epoch_flows = sampler.sample(flows_per_epoch)
+        if len(epoch_flows) < flows_per_epoch:
             print(
                 f"  NOTE: epoch {epoch + 1} is reusing flows because the available pool is smaller than "
-                f"the requested {benign_epoch_target + malicious_epoch_target} samples"
+                f"the requested {flows_per_epoch} samples"
             )
 
-        print(f"Building augmented normalized flows for epoch {epoch} (recycled sampling)")
-        flows_orig = precompute_normalized_flows(epoch_flows, normalization_stats, label=f"epoch {epoch} original")
-        flows_aug = precompute_augmented_normalized_flows(epoch_flows, normalization_stats, label=f"epoch {epoch}")
+        # Diagnostic logging only (ground-truth IDs are never passed to the model or loss)
+        if malicious_id_set is not None:
+            n_malicious_epoch = sum(1 for flow in epoch_flows if id(flow) in malicious_id_set)
+            n_benign_epoch = len(epoch_flows) - n_malicious_epoch
+            malicious_share_epoch = n_malicious_epoch / max(len(epoch_flows), 1)
+        else:
+            n_benign_epoch, n_malicious_epoch, malicious_share_epoch = len(epoch_flows), 0, 0.0
 
+        # Draw a per-batch augmentation activation probability for this epoch
+        aug_rng = np.random.default_rng(MIX_SEED + epoch * 1000)
+        batch_act_probs = aug_rng.uniform(AUG_PROB_MIN, AUG_PROB_MAX, size=n_batches_target)
+
+        # Assign each contiguous block of `batch_size` flows its batch activation probability
+        epoch_act_probs = []
+        for b in range(n_batches_target):
+            epoch_act_probs.extend([float(batch_act_probs[b])] * batch_size)
+
+        print(
+            f"Building normalized flows for epoch {epoch} (recycled sampling): "
+            f"benign={n_benign_epoch}, malicious={n_malicious_epoch} "
+            f"(malicious share={malicious_share_epoch * 100:.1f}%) | "
+            f"Batch aug prob: [{batch_act_probs.min():.2f}, {batch_act_probs.max():.2f}] "
+            f"(mean={batch_act_probs.mean():.2f})"
+        )
+        flows_orig = precompute_normalized_flows(epoch_flows, normalization_stats, label=f"epoch {epoch} original")
+        flows_aug = precompute_augmented_normalized_flows(
+            epoch_flows,
+            normalization_stats,
+            label=f"epoch {epoch}",
+            flow_act_probs=epoch_act_probs,
+        )
+
+        # Keep original and augmented tensors row-aligned; `shuffle=False` preserves the contiguous `batch_size` blocks paired with `batch_act_probs[b]` (flow order is already shuffled upstream by `CyclicFlowSampler`).
         dataset = TensorDataset(flows_orig, flows_aug)
         dataloader = DataLoader(
             dataset,
             batch_size=batch_size,
-            shuffle=True,
+            shuffle=False,
             num_workers=0,
             pin_memory=USE_CUDA,
             drop_last=True,
         )
 
         total_loss = 0.0
-        n_batches = 0
+        n_batches_seen = 0
 
         for batch_orig, batch_aug in dataloader:
             batch_orig = batch_orig.to(DEVICE, non_blocking=True)
@@ -1262,6 +2148,7 @@ def run_contrastive_pretraining_with_recycling(pretrain_benign_pool, pretrain_ma
             with torch.amp.autocast(device_type=DEVICE.type, enabled=USE_CUDA):
                 z_i = model.forward_contrastive(batch_orig)
                 z_j = model.forward_contrastive(batch_aug)
+                # Symmetric NT-Xent over all flows in the batch (no supervised term or labels)
                 loss = contrastive_loss(z_i, z_j)
 
             scaler.scale(loss).backward()
@@ -1269,9 +2156,9 @@ def run_contrastive_pretraining_with_recycling(pretrain_benign_pool, pretrain_ma
             scaler.update()
 
             total_loss += loss.item()
-            n_batches += 1
+            n_batches_seen += 1
 
-        avg_loss = total_loss / max(n_batches, 1)
+        avg_loss = total_loss / max(n_batches_seen, 1)
         stop = early_stopping.step(avg_loss, model)
         stop_marker = " [best]" if early_stopping.counter == 0 else f" [no improvement {early_stopping.counter}/{patience}]"
         print(f"Epoch [{epoch + 1}/{epochs}] | Contrastive Loss: {avg_loss:.4f}{stop_marker}")
@@ -1293,6 +2180,7 @@ def run_contrastive_pretraining_with_recycling(pretrain_benign_pool, pretrain_ma
             print(f"Early stopping triggered at epoch {epoch + 1}. Restoring best weights.")
             break
 
+    # --- 4. Best-Weight Restoration ---
     if USE_CUDA:
         torch.cuda.empty_cache()
 
@@ -1301,263 +2189,254 @@ def run_contrastive_pretraining_with_recycling(pretrain_benign_pool, pretrain_ma
     return model
 
 # %% [markdown]
-# ### Supervised Fine-tuning Function
-# - After contrastive pre-training, this function fine-tunes a fully connected layer on top of the frozen encoder using a small set of labeled samples, allowing the model to adapt to the specific classification task with limited labeled data while leveraging the robust feature representations learned during the pre-training phase
+# ### Label-Free Scoring: Discovery of the Benign Region in Embedding Space (Phase 3)
+# 
+# Once contrastive pre-training completes, the encoder is frozen and an unsupervised **2-component gaussian mixture model (`gmm2_mean`)** is fitted **once** on the L2-normalized embeddings of `training_pool` (benign + mixed malicious, without any labels):
+# 
+# - **Model specification:** A 2-component `GaussianMixture` with diagonal covariance (`covariance_type="diag"`, `reg_covar=1e-4`) is fitted in the $512$-dimensional embedding space.
+# - **Benign component identification (`gmm2_mean`):** Under a benign-dominated traffic stream, the benign cluster is identified without labels as the gaussian component whose L2-normalized mean $\hat{\mu}_c$ has the highest cosine similarity with the normalized global mean $\hat{\mu}_{\text{global}}$ of `training_pool`:
+#   $$c_{\text{benign}} = \arg\max_{c \in \{0, 1\}} \big(\hat{\mu}_c^\top \hat{\mu}_{\text{global}}\big), \qquad c_{\text{malicious}} = 1 - c_{\text{benign}}$$
+# - **Maliciousness score:** Each flow embedding $\hat{h}$ is scored in $[0, 1]$ via its posterior probability of belonging to the non-benign component, $s(\hat{h}) = P(c = c_{\text{malicious}} \mid \hat{h})$.
+# - **Scorer interface:** Exposes `score_batch` (for pre-normalized GPU/CPU tensors) and `score_flows` (for chunked normalization and scoring of raw flows), returning scores in $[0, 1]$ consumed by Phase 4 calibration and evaluation.
 
 # %%
-# Phase 2: Model fine tuning on a few labeled samples
-# Behaviour Generator FROZEN -> Encoder MLP (0.1x lr) + classifier head trained
-#   
-# Args:
-#  - pretrained_model: Model returned from Phase 1
-#  - labeled_flows: List of raw traffic flows
-#  - labels: List of integers (0: Benign, 1: Malicious)
-#  - normalization_stats: Mean/std statistics used to normalize raw flows
-#  - patience: Early stopping patience (epochs without improvement before stopping)
-#  - precomputed_flows: Optional pre-computed normalized flow tensor to avoid recomputation
-#    
-# GPU-FIRST design (no DataLoader / no CPU work during training):
-#  - Support set loaded entirely in VRAM (typically ~250 samples = N-shot per class + 200 benign)
-#  - Direct tensor indexing on GPU — zero CPU involvement per epoch
-#  - Mixed Precision (AMP) for Tensor Core acceleration
+# ==============================================================================
+# PHASE 3: UNSUPERVISED BENIGN-REGION DISCOVERY & GMM SCORER (gmm2_mean)
+# ==============================================================================
 
-def run_supervised_finetuning(pretrained_model, labeled_flows, labels, normalization_stats, epochs=500, batch_size=32, learning_rate=5e-5, patience=10, precomputed_flows=None):
-    print(f"--- Starting Phase 2: Supervised Fine-tuning (Few-Shot) (Max Epochs: {epochs}, Patience: {patience}) ---")
-    
-    model = pretrained_model.to(DEVICE)                                                                                                             # Device setup and model preparation
-    
-    # Fine-tuning strategy: Selective unfreezing for improved few-shot generalization
-    # Freeze Behaviour Generator (Transformer) to preserve learned feature extraction
-    for param in model.behaviour_generator.parameters():
-        param.requires_grad = False
-        
-    # Unfreeze Encoder MLP with reduced learning rate (0.1x classifier rate)
-    # Gradual adaptation prevents overfitting on limited labeled samples
-    for param in model.encoder_mlp.parameters():
-        param.requires_grad = True
-        
-    # Unfreeze Classifier Head (fully connected layer) with normal learning rate
-    # Task-specific adaptation on few-shot support set
-    for param in model.classifier_head.parameters():
-        param.requires_grad = True
-        
-    # Optimizer: differential learning rates with weight decay regularization
-    # Encoder gets reduced LR to prevent feature collapse on small N-shot sets
-    optimizer = optim.Adam([
-        {'params': model.encoder_mlp.parameters(), 'lr': learning_rate * 0.1},
-        {'params': model.classifier_head.parameters(), 'lr': learning_rate}
-    ], weight_decay=1e-3)
-    
-    # Class imbalance management with Focal Loss: Compute class weights based on the distribution of labels in the support set to handle potential class imbalance in few-shot scenarios where there are significantly fewer malicious samples compared to benign ones
-    label_t = torch.tensor(labels, dtype=torch.long)                                                                                                # Conversion of the list of labels into a torch tensor for easier manipulation and computation of class weights
-    counts = torch.bincount(label_t, minlength=2).float().clamp(min=1.0)                                                                            # Computation of the count of samples for each class (benign and malicious) using torch.bincount that counts occurrences number of each class label in the support set, and clamping the counts to a minimum of 1.0 to avoid division by zero when calculating class weights
-    class_alpha = len(labels) / (counts * len(counts))                                                                                              # Calculation of the class weights (alpha) for focal loss based on the inverse frequency of each class in the support set, where the weight for each class is proportional to the total number of samples divided by the count of samples for that class
-    class_alpha = class_alpha / class_alpha.mean()                                                                                                  # Normalization of the class weights so that their mean is 1.0: Maintain a balanced contribution of each class to the loss during training while still addressing class imbalance effectively
-    criterion = FocalLoss(alpha=class_alpha.to(DEVICE), gamma=FOCAL_LOSS_GAMMA)                                                                     # Initialization of the FocalLoss criterion with the computed class weights (alpha) and a specified gamma value to handle class imbalance during fine-tuning
-    
-    # Pre-compute normalized flows if not provided
-    if precomputed_flows is not None:
-        flows_tensor = precomputed_flows
-    else:
-        flows_tensor = precompute_normalized_flows(labeled_flows, normalization_stats, label="fine-tuning")
-    
-    # Move entire support set to GPU VRAM
-    flows_gpu = flows_tensor.to(DEVICE)                                                                                                             # Move the normalized flows tensor to the specified device 
-    labels_gpu = torch.tensor(labels, dtype=torch.long, device=DEVICE)                                                                              # Move the labels tensor to the specified device for training
-    n_samples = flows_gpu.shape[0]                                                                                                                  # Get the number of samples in the support set from the shape of the flows tensor to report the size of the dataset being used for fine-tuning
-    del flows_tensor                                                                                                                                 # Free CPU memory as the flows tensor is now on GPU
-    
-    scaler = torch.amp.GradScaler('cuda', enabled=USE_CUDA)                                                                                            # Initialization of the GradScaler for automatic mixed precision training during fine-tuning
-    
-    early_stopping = EarlyStopping(patience=patience)                                                                                               # Initialization of the EarlyStopping utility for monitoring the supervised loss during fine-tuning and determining when to stop training if there is no improvement
-    
-    n_batches = max(1, n_samples // batch_size)                                                                                                     # Calculation of the number of batches per epoch based on the number of samples in the support set and the specified batch size for training (At least 1 batch even if the support set is smaller than the batch size)
-    
-    model.train()                                                                                                                                   # Set to train mode
-    
-    # Training loop for supervised fine-tuning
-    for epoch in range(epochs):
-        # Parameters for tracking loss and accuracy
-        total_loss = 0.0
-        correct = 0
-        total = 0
-        
-        perm = torch.randperm(n_samples, device=DEVICE)                                                                                             # Shuffle indices on GPU (no CPU round-trip)
-        
-        # Loop over batches
-        for b in range(n_batches):
-            idx = perm[b * batch_size : (b + 1) * batch_size]                                                                                       # Batch indexing using shuffled indices to create batches of data for training
-            inputs = flows_gpu[idx]                                                                                                                 # Select inputs for the current batch
-            targets = labels_gpu[idx]                                                                                                               # Select targets for the current batch
-            
-            optimizer.zero_grad(set_to_none=True)                                                                                                   # Zero gradients for the optimizer before the backward pass
-            
-            # Forward pass with AMP
-            with torch.amp.autocast(device_type=DEVICE.type, enabled=USE_CUDA):
-                outputs = model.forward_classifier(inputs)                                                                                          # Forward pass through the classifier head of the model to obtain the output logits for the current batch of inputs
-                loss = criterion(outputs, targets)                                                                                                  # Computation of the loss using the FocalLoss criterion
-            
-            scaler.scale(loss).backward()                                                                                                           # Backward pass with gradient scaling to handle mixed precision training and prevent underflow issues when using float16 precision on GPUs
-            scaler.step(optimizer)                                                                                                                  # Update model weights based on the computed gradients and the optimization algorithm
-            scaler.update()                                                                                                                         # Update the scaler for the next iteration
-            
-            total_loss += loss.item()                                                                                                               # Accumulation of the total loss for the epoch by adding the loss from the current batch
-            
-            _, predicted = torch.max(outputs.data, 1)                                                                                               # Get predicted class labels taking the index of the maximum logit for each sample in the batch
-            total += targets.size(0)                                                                                                                # Update total count of samples processed for accuracy calculation
-            correct += (predicted == targets).sum().item()                                                                                          # Update count of correct predictions for accuracy calculation
-            
-        avg_loss = total_loss / n_batches                                                                                                           # Calculation of the average loss for the epoch
-        accuracy = 100 * correct / total if total > 0 else 0                                                                                        # Calculation of the accuracy for the epoch based on the total number of correct predictions and the total number of samples processed
-        
-        # Early stopping check
-        stop = early_stopping.step(avg_loss, model)
-        stop_marker = " [best]" if early_stopping.counter == 0 else f" [no improvement {early_stopping.counter}/{patience}]"
-        print(f"Epoch [{epoch+1}/{epochs}] | Loss: {avg_loss:.4f} | Accuracy: {accuracy:.2f}%{stop_marker}")
-        
-        # If early stopping is triggered break training loop and restore best weights
-        if stop:
-            print(f"Early stopping triggered at epoch {epoch+1}. Restoring best weights.")
-            break
-    
-    # Cleanup GPU memory
-    del flows_gpu, labels_gpu
-    if USE_CUDA:
-        torch.cuda.empty_cache()
-    
-    # Restore best model weights found during fine-tuning
-    early_stopping.restore_best(model)
-    
-    print("Fine-tuning Complete")
-    return model
+def _normalize_embedding_rows(x):
+    """L2-normalize a 2D numpy embedding matrix row-wise (safe for zero-norm rows)."""
+    x = np.asarray(x, dtype=np.float64)
+    norm = np.linalg.norm(x, axis=1, keepdims=True)
+    # Skip full copy when embeddings are already L2-normalized at extraction time
+    nonzero = norm > 0
+    if np.allclose(norm[nonzero], 1.0, atol=1e-5):
+        return x
+    return x / np.maximum(norm, 1e-12)
 
-# %% [markdown]
-# # Model Evaluation
-# Comprehensive robustness evaluation with 6 obfuscation strategies:
-# 
-# **Standard Evaluation**
-# - Clean test: F1, recall, AUC on unmodified traffic
-# 
-# **Robustness Evaluation (6 Obfuscation Strategies):**
-# 1. **IDP (Inserting Dummy Packets)**: q=0.3, context-aware fake ACKs/fragments
-# 2. **APR (Altered Packet Rate)**: IAT modification by factor ±50%
-# 3. **INP (Inserting Noise)**: Perturb packet length and IAT with p=0.5
-# 4. **IBP (Inserting Benign Packets)**: Mix benign traffic packets with p_b=0.3
-# 5. **Handshake Padding**: Match legitimate certificate sizes for first 8 packets
-# 
-# All metrics computed on query set with PR-calibrated decision threshold (target precision 0.95+)
 
-# %%
-# Calibrate a decision threshold from the Precision-Recall curve.
-#
-# Strategy:
-#  1. Prefer thresholds that satisfy precision >= target_precision.
-#  2. Among them, pick the threshold with maximum recall.
-#  3. If none satisfy the precision target, fallback to max F1 point on PR curve.
-#
-# Returns:
-#  - threshold (float), calibration_info (dict)
-def find_best_threshold(labels_np, probs_np, target_precision=0.95, min_threshold=0.5):
-    precision, recall, thresholds = precision_recall_curve(labels_np, probs_np)                                                         # Compute precision-recall curve using sklearn, which returns arrays of precision, recall, and thresholds for different decision thresholds based on the true labels and predicted probabilities for the positive class
+class BenignRegionScorer:
+    """
+    Unsupervised 2-component GMM scorer fitted on `training_pool` embeddings.
 
-    # If no thresholds, return default 0.5 with zero metrics
-    if thresholds.size == 0:
-        print("Warning: No thresholds found in precision-recall curve. Returning default threshold 0.5 with zero metrics")
-        return 0.5, {
-            "method": "fallback-empty-pr",
-            "target_precision": float(target_precision),
-            "threshold": 0.5,
-            "precision": 0.0,
-            "recall": 0.0,
-            "f1": 0.0,
-            "tn": 0,
-            "fp": 0,
-            "fn": 0,
-            "tp": 0,
+    Holds a reference to the frozen encoder so that `score_batch` (for already-normalized tensors)
+    and `score_flows` (for raw traffic flows) can compute embeddings and return a temperature-scaled
+    maliciousness score in [0, 1] without posterior sigmoid saturation.
+    """
+
+    def __init__(self, method, model, device=None):
+        self.method = method
+        self.model = model
+        self.device = device if device is not None else next(model.parameters()).device
+        self.global_mean = None
+        self.benign_component = None
+        self.malicious_component = None
+        self.gmm = None
+        self.logit_center = 0.0
+        self.logit_scale = 1.0
+        self.fitted = False
+
+    # ------------------------------------------------------------------
+    # Embedding Helpers
+    # ------------------------------------------------------------------
+    def embed_normalized_batch(self, normalized_batch):
+        """Embed an already-normalized (N, K, 3) tensor and return L2-normalized float64 embeddings."""
+        self.model.eval()
+        device = normalized_batch.device
+        use_cuda = device.type == "cuda"
+        with torch.no_grad():
+            with torch.amp.autocast(device_type=device.type, enabled=use_cuda):
+                h = self.model.forward_encoder(normalized_batch)
+            h = F.normalize(h.float(), dim=1)
+        return h.detach().cpu().numpy().astype(np.float64)
+
+    def embed_flows(self, flows, normalization_stats, batch_size=16384, label="scorer-embedding"):
+        """Normalize and embed raw flows in chunks to bound CPU/GPU memory usage."""
+        n = len(flows)
+        if n == 0:
+            return np.zeros((0, ENCODER_FEATURE_DIM), dtype=np.float64)
+        chunks = []
+        for start in range(0, n, batch_size):
+            end = min(start + batch_size, n)
+            normalized = precompute_normalized_flows(
+                flows[start:end], normalization_stats, label=f"{label} [{start + 1}-{end}]"
+            ).to(self.device)
+            chunks.append(self.embed_normalized_batch(normalized))
+            del normalized
+            if USE_CUDA:
+                torch.cuda.empty_cache()
+        return np.concatenate(chunks, axis=0)
+
+    # ------------------------------------------------------------------
+    # Unsupervised Fitting (training_pool only)
+    # ------------------------------------------------------------------
+    def fit(self, embeddings):
+        """Fit a 2-component diagonal GMM and identify the benign component via `gmm2_mean`."""
+        H = _normalize_embedding_rows(embeddings)
+        if H.shape[0] < 2:
+            raise ValueError("BenignRegionScorer.fit requires at least 2 training embeddings")
+        self.global_mean = H.mean(axis=0)
+
+        # Diagonal covariance is faster and numerically more stable in 512-d than full covariance
+        gmm = GaussianMixture(
+            n_components=2,
+            covariance_type="diag",
+            reg_covar=1e-4,
+            random_state=42,
+            n_init=5,
+            max_iter=300,
+        )
+        gmm.fit(H)
+
+        # Benign heuristic (gmm2_mean): component whose mean has highest cosine similarity to global_mean
+        means = _normalize_embedding_rows(gmm.means_)
+        global_unit = self.global_mean / max(np.linalg.norm(self.global_mean), 1e-12)
+        benign = int(np.argmax(means @ global_unit))
+
+        self.gmm = gmm
+        self.benign_component = benign
+        self.malicious_component = 1 - benign
+        self.fitted = True
+
+        # Label-free temperature scaling on training_pool log-odds to prevent [0, 1] saturation
+        delta_train = self._log_odds(H)
+        self.logit_center = 0.0
+        self.logit_scale = float(max(np.quantile(np.abs(delta_train), 0.999) / 6.0, 1e-6))
+        return self
+
+    # ------------------------------------------------------------------
+    # Scoring
+    # ------------------------------------------------------------------
+    def _log_odds(self, H):
+        """Compute log-odds log(pi_m * N(h|mu_m, Sigma_m)) - log(pi_b * N(h|mu_b, Sigma_b)) in float64."""
+        wlp = self.gmm._estimate_weighted_log_prob(H)
+        return wlp[:, self.malicious_component] - wlp[:, self.benign_component]
+
+    def score_embeddings(self, embeddings):
+        """Map embeddings to temperature-scaled maliciousness scores in [0, 1]."""
+        if not self.fitted:
+            raise RuntimeError("BenignRegionScorer must be fitted before scoring")
+        H = _normalize_embedding_rows(embeddings)
+        z = (self._log_odds(H) - self.logit_center) / self.logit_scale
+        return expit(z)
+
+    def score_batch(self, normalized_batch):
+        """Score an already-normalized (N, K, 3) tensor; returns a float32 tensor on the input device."""
+        embeddings = self.embed_normalized_batch(normalized_batch)
+        scores = self.score_embeddings(embeddings)
+        return torch.from_numpy(scores.astype(np.float32)).to(normalized_batch.device)
+
+    def score_flows(self, flows, normalization_stats, batch_size=16384, label="scorer"):
+        """Score raw flows (normalization -> embedding -> GMM log-odds score) in memory-bounded chunks."""
+        n = len(flows)
+        if n == 0:
+            return np.zeros((0,), dtype=np.float32)
+        all_scores = []
+        for start in range(0, n, batch_size):
+            end = min(start + batch_size, n)
+            normalized = precompute_normalized_flows(
+                flows[start:end], normalization_stats, label=f"{label} [{start + 1}-{end}]"
+            ).to(self.device)
+            all_scores.append(self.score_batch(normalized).detach().cpu().numpy())
+            del normalized
+            if USE_CUDA:
+                torch.cuda.empty_cache()
+        return np.concatenate(all_scores).astype(np.float32)
+
+    # ------------------------------------------------------------------
+    # Persistence
+    # ------------------------------------------------------------------
+    def state_dict(self):
+        """Serializable scorer state (fitted GMM, component indices, scaling params, and metadata)."""
+        return {
+            "scoring_method": self.method,
+            "benign_component": self.benign_component,
+            "malicious_component": self.malicious_component,
+            "global_mean": self.global_mean,
+            "gmm": self.gmm,
+            "logit_center": self.logit_center,
+            "logit_scale": self.logit_scale,
+            "target_fpr": TARGET_FPR,
         }
 
-    # Skip the first point to align with thresholds 
-    precision_t = precision[1:]
-    recall_t = recall[1:]
 
-    valid = np.where((precision_t >= target_precision) & (thresholds >= min_threshold))[0]                                              # Find indices of thresholds that satisfy the target precision and minimum threshold constraints
+def fit_scorer_on_training_pool(model, training_pool_embeddings, method):
+    """Fit the label-free GMM scorer on `training_pool` embeddings and return it."""
+    scorer = BenignRegionScorer(method, model=model, device=next(model.parameters()).device)
+    scorer.fit(training_pool_embeddings)
+    print(
+        f"  [Scorer:{method}] benign_component={scorer.benign_component} "
+        f"malicious_component={scorer.malicious_component} "
+        f"logit_scale={scorer.logit_scale:.4f}"
+    )
+    return scorer
 
-    # If valid thresholds exist pick the one with maximum recall, otherwise fallback to max F1 point on PR curve
-    if valid.size > 0:
-        best_idx = int(valid[np.argmax(recall_t[valid])])
-        method = "max-recall-at-target-precision"
-    else:
-        f1_t = (2.0 * precision_t * recall_t) / (precision_t + recall_t + 1e-12)
-        best_idx = int(np.nanargmax(f1_t))
-        method = "fallback-max-f1-pr"
-
-    best_t = float(thresholds[best_idx])                                                                                                # Get the best threshold based on the selected index from the thresholds array
-    preds = (probs_np >= best_t).astype(int)                                                                                            # Generate binary predictions based on best threshold by comparing predicted probabilities to threshold and converting them to integer class labels (0 or 1)
-    tn, fp, fn, tp = confusion_matrix(labels_np, preds, labels=[0, 1]).ravel()                                                          # Confusion matrix computation
-    precision_best = tp / max(tp + fp, 1)                                                                                               # Calculation of the precision at the best threshold based on the confusion matrix values
-    recall_best = tp / max(tp + fn, 1)                                                                                                  # Calculation of the recall at the best threshold based on the confusion matrix values
-    f1_best = (2.0 * precision_best * recall_best) / max(precision_best + recall_best, 1e-12)                                           # Calculation of the F1 score at the best threshold based on the precision and recall values
-
-    # Compile calibration info for reporting and analysis
-    info = {
-        "method": method,
-        "target_precision": float(target_precision),
-        "min_threshold": float(min_threshold),
-        "threshold": best_t,
-        "precision": float(precision_best),
-        "recall": float(recall_best),
-        "f1": float(f1_best),
-        "tn": int(tn),
-        "fp": int(fp),
-        "fn": int(fn),
-        "tp": int(tp),
-        "n_points": int(thresholds.size),
-    }
-
-    return best_t, info
-
-
-# Method for inference on Behaviour matrices already in VRAM
-# Avoids CPU round-trips until the final metric computation.
+# %% [markdown]
+# ## Model Evaluation & Adversarial Robustness (Phase 4)
 # 
-# Args:
-#  - model: ARTSModel on GPU
-#  - behaviour_gpu: (N, K, 3) tensor already on GPU
-#  - labels_gpu: (N,) long tensor already on GPU
-#  - eval_batch_size: batch size for inference (no gradients = can be large)
-#  - threshold: probability threshold for positive class (default 0.5)
-# Returns:
-#  (f1, recall, auc) tuple
-def evaluate_behaviour_matrices(model, behaviour_gpu, labels_gpu, eval_batch_size=256, threshold=0.5, return_probs=False):
-    model.eval()                                                                                                                        # Set model to evaluation mode
-    device = behaviour_gpu.device                                                                                                            # Get the device of the Behaviour tensor to ensure that inference is run on the same device
-    use_cuda = device.type == "cuda"                                                                                                    # Determine if CUDA is being used based on the device type for potential optimizations during inference
-    n = behaviour_gpu.shape[0]                                                                                                               # Get the number of samples from the shape of the Behaviour tensor to determine how many samples will be evaluated during inference
-    
-    # Definition of lists to accumulate predictions and probabilities for the entire dataset during inference
+# Evaluates the frozen encoder and fitted `BenignRegionScorer` (`gmm2_mean`) on the **disjoint, never-seen test pool** (`test_benign_from_pool` + `test_malicious_pool`). Binary predictions are produced using the **label-free `benign_region_quantile` decision threshold** calibrated on the validation pool at `TARGET_FPR = 0.01`, while ground-truth labels are used **exclusively at this final reporting step** to compute `F1`, `Recall`, `ROC-AUC`, and the confusion matrix (`TP`, `TN`, `FP`, `FN`).
+# 
+# ### Evaluation scenarios (Clean baseline + 6 TLS 1.3 obfuscation strategies)
+# * **Baseline - Clean test:** Unmodified never-seen benign and malicious test flows.
+# * **Robustness benchmark (6 protocol-compliant obfuscation strategies applied prior to normalization):**
+#   1. **IDP (Inserting Dummy Packets, `IDP_Q = 0.45`):** Injects post-handshake `NewSessionTicket` records and decoy bursts (`keepalive_pingpong`, `mtu_decoy_burst`, `coalesced_noise`).
+#   2. **APR (Altered Packet Rate, `APR_FACTOR` $\in$ `[0.05, 12.0]`):** Reshapes inter-arrival times across three traffic regimes (`bimodal_web`, `heavy_log_jitter`, `de_and_re_coalesce`).
+#   3. **INP (Inserting Noise into Packets, `INP_P = 0.75`):** Applies RFC 8446 inner-plaintext zero-padding (`bucket_align`, `mtu_or_jumbo`, `heavy_random`) combined with IAT jitter.
+#   4. **IBP (Inserting Benign Packets, `IBP_PB = 0.45`):** Inserts bursts of 1–3 post-handshake records sampled from legitimate benign donor flows.
+#   5. **HPO (Handshake Padding & Morphing):** Applies RFC 7685 `ClientHello` padding, `Client Finished` padding, S2C handshake record splitting/coalescing/morphing, `ChangeCipherSpec` toggling, and post-handshake chaff.
+#   6. **Full combined (`Full_Combined`):** Sequentially chains `HPO`, post-handshake record coalescing, `NewSessionTicket` injection, budget-capped `IBP`/`IDP`/record-splitting, `INP`, and `APR`.
+
+# %%
+# ==============================================================================
+# PHASE 4: BATCHED INFERENCE & EVALUATION METRICS
+# ==============================================================================
+def evaluate_behaviour_matrices(
+    model,
+    behaviour_gpu,
+    labels_gpu,
+    eval_batch_size=256,
+    threshold=0.5,
+    return_probs=False,
+    score_fn=None,
+):
+    """
+    Runs batched inference on pre-normalized flow tensors using the label-free scorer and computes classification metrics (F1, Recall, ROC-AUC, and Confusion Matrix).
+
+    Args:
+        model (ARTSModel): Frozen ARTS model (kept for interface compatibility).
+        behaviour_gpu (torch.Tensor): Pre-normalized flow tensor of shape (N, K, 3) on device.
+        labels_gpu (torch.Tensor): Ground-truth binary labels of shape (N,) (reporting only).
+        eval_batch_size (int): Batch size for forward passes (default: 256).
+        threshold (float): Decision threshold in [0, 1] applied to maliciousness scores.
+        return_probs (bool): If True, also returns the 1D numpy array of predicted scores.
+        score_fn (callable): Required callable mapping a (B, K, 3) tensor to scores in [0, 1].
+
+    Returns:
+        tuple: `(f1, recall, auc)` or `(f1, recall, auc, all_probs_np)` if `return_probs=True`.
+    """
+    if score_fn is None:
+        raise ValueError("evaluate_behaviour_matrices requires a score_fn (embeddings -> score)")
+
+    model.eval()
+    n = behaviour_gpu.shape[0]
+
     all_preds = []
     all_probs = []
-    
-    # Inference loop: Process the Behaviour matrices in batches to manage GPU memory usage and accumulate predicted probabilities and binary predictions for the positive class based on the specified threshold
+
+    # Batched inference loop (no gradients required)
     with torch.no_grad():
         for i in range(0, n, eval_batch_size):
-            batch = behaviour_gpu[i:i + eval_batch_size]                                                                                     # Select a batch of Behaviour matrices for inference based on the current index and the specified evaluation batch size
-            
-            # Forward pass with Automatic Mixed Precision for potential performance improvement on GPUs
-            with torch.amp.autocast(device_type=device.type, enabled=use_cuda):
-                logits = model.forward_classifier(batch)
-            
-            # Compute probabilities using softmax and accumulate the probability of the positive class (index 1) and the binary predictions based on the specified threshold for the entire dataset
-            probs = torch.softmax(logits.float(), dim=1)
-            all_probs.append(probs[:, 1])
-            all_preds.append((probs[:, 1] >= threshold).long())
-    
-    # Concatenate on GPU, then single transfer to CPU for sklearn metrics
+            batch = behaviour_gpu[i:i + eval_batch_size]
+            scores = score_fn(batch).detach().float().view(-1)  # Label-free score in [0, 1]
+            all_probs.append(scores.cpu())
+            all_preds.append((scores.cpu() >= threshold).long())
+
+    # Concatenate batch outputs on CPU and convert to NumPy for scikit-learn metrics
     all_probs_np = torch.cat(all_probs).cpu().numpy()
     all_preds_np = torch.cat(all_preds).cpu().numpy()
     all_targets_np = labels_gpu.cpu().numpy()
-    
-    # Compute metrics using sklearn based on the true labels and predicted probabilities and binary predictions for the positive class
+
+    # Compute F1, Recall, and ROC-AUC against ground-truth evaluation labels
     f1 = f1_score(all_targets_np, all_preds_np, zero_division=0)
     recall = recall_score(all_targets_np, all_preds_np, zero_division=0)
     try:
@@ -1571,127 +2450,135 @@ def evaluate_behaviour_matrices(model, behaviour_gpu, labels_gpu, eval_batch_siz
 
     tn, fp, fn, tp = confusion_matrix(all_targets_np, all_preds_np, labels=[0, 1]).ravel()
     print(f"Confusion Matrix: TP={tp}, TN={tn}, FP={fp}, FN={fn}")
-    
-    if return_probs:
-        return f1, recall, auc, all_probs_np
-    return f1, recall, auc
-
-
-# Evaluates a large set of flows without ever materialising the full Behaviour tensor
-# Flows are processed in chunks of `batch_size`: Behaviour matrices are computed, moved to GPU, inference is run, then memory is freed before the next chunk
-# This avoids OOM when evaluating hundreds-of-thousands of flows.
-def evaluate_flows_batched(model, flows, labels, normalization_stats, label="batched", batch_size=5000, threshold=0.5, return_probs=False):
-    device = next(model.parameters()).device                                                                                            # Get the device used for the training
-    use_cuda = device.type == "cuda"                                                                                                    # Select cuda if used in the training phase
-
-    n = len(flows)                                                                                                                      # Number of flows to be considered
-    
-    # Arrays to hold predictions and probabilities
-    all_preds = []
-    all_probs = []
-
-    print(f"  Batched evaluation of {n} flows ({label}), chunk_size={batch_size}")
-
-    # Cycle all the flows per batch size
-    for start in range(0, n, batch_size):
-        end = min(start + batch_size, n)                                                                                                # Obtain the end of the batch (Minimum between the batch size with respect to the beginning and the entire length for the last one)
-        chunk_flows  = flows[start:end]                                                                                                 # Obtainement of the flows that compose the considered chunk
-        chunk_normalized = precompute_normalized_flows(chunk_flows, normalization_stats, label=f"{label} [{start+1}-{end}]")            # Computations of the normalized flows for the batch
-        chunk_normalized = chunk_normalized.to(device)                                                                                   # Normalized flows sent to the device used for training
-
-        model.eval()                                                                                                                    # Model setted to evaluation mode
-        with torch.no_grad():                                                                                                           # torch.no_grad() because in inference mode and there is no need to compute gradients
-            for i in range(0, len(chunk_flows), 256):                                                                                   # Cycle the flows of the batch per 256 samples to avoid OOM during inference
-                batch = chunk_normalized[i:i + 256]                                                                                     # Creation of the batch of normalized flows for inference
-                with torch.amp.autocast(device_type=device.type, enabled=use_cuda):                                                     # torch.amp.autocast for potential performance improvement on GPUs during inference
-                    logits = model.forward_classifier(batch)                                                                            # Forward pass through the classifier head of the model to obtain the output logits for the current batch of normalized flows
-                probs = torch.softmax(logits.float(), dim=1)                                                                            # Probabilities computation using softmax based on the output logits from the model for the current batch of normalized flows
-                all_probs.append(probs[:, 1].cpu())                                                                                     # Accumulation of the probabilities for the positive class (index 1) for the entire dataset by appending them to the all_probs list and moving them to CPU
-                all_preds.append((probs[:, 1].cpu() >= threshold).long())                                                               # Accumulation of the binary predictions for the positive class based on the specified threshold for the entire dataset by appending them to the all_preds list and moving them to CPU
-
-        # Free GPU memory before next chunk
-        del chunk_normalized
-        if use_cuda:
-            torch.cuda.empty_cache()
-
-    # Concatenation of all predictions, probabilities, and labels into single numpy arrays for metric computation using sklearn
-    all_probs_np  = torch.cat(all_probs).numpy()
-    all_preds_np  = torch.cat(all_preds).numpy()
-    all_labels_np = np.array(labels)
-
-    f1 = f1_score(all_labels_np, all_preds_np, zero_division=0)                                                                         # Calculation of the F1 score based on the true labels and binary predictions for the positive class using sklearn's f1_score function, with zero_division=0 to handle cases where there are no positive predictions
-    recall = recall_score(all_labels_np, all_preds_np, zero_division=0)                                                                 # Calculation of the recall score based on the true labels and binary predictions for the positive class using sklearn's recall_score function, with zero_division=0 to handle cases where there are no positive predictions
-    # Computation of the AUC score based on the true labels and predicted probabilities for the positive class using sklearn's roc_auc_score function, with error handling to return 0.0 if there is a ValueError or if the computed AUC is NaN
-    try:
-        auc = roc_auc_score(all_labels_np, all_probs_np)
-        if np.isnan(auc):
-            auc = 0.0
-    except ValueError:
-        auc = 0.0
-
-    print(f"Evaluation Results:\nF1: {f1:.4f}\nRecall: {recall:.4f}\nAUC: {auc:.4f}")
-
-    # Print confusion matrix
-    tn, fp, fn, tp = confusion_matrix(all_labels_np, all_preds_np, labels=[0, 1]).ravel()
-    print(f"Confusion Matrix:\nTN: {tn} | FP: {fp}\nFN: {fn} | TP: {tp}")
 
     if return_probs:
         return f1, recall, auc, all_probs_np
     return f1, recall, auc
-
 
 # %% [markdown]
-# ### Plot generation utilities
-# Mirrors run_phase4_plots_sensitivity.py: distribution plots and confusion matrices
-# for the Phase 4 robustness evaluation, saved under GRAPHS_DIR.
+# ### Robustness Benchmark & Diagnostic Visualization Utilities (Phase 4)
+# 
+# Orchestrates the end-to-end Phase 4 evaluation across the clean baseline and all 6 TLS 1.3 obfuscation scenarios, generating per-source diagnostic breakdowns and publication-ready PDF figures under `GRAPHS_DIR`:
+# 
+# * **Visualization & Per-source diagnostics:**
+#   * `plot_confusion_matrix`: Renders and exports the $2 \times 2$ confusion matrix at the calibrated `benign_region_quantile` threshold to `GRAPHS_DIR/ConfusionMatrices/confusion_matrix_<scenario>.pdf`.
+#   * `plot_scenario_distributions`: Exports a 3-panel maliciousness score histogram (Global, ground-truth benign, and ground-truth malicious) with the decision threshold overlaid to `GRAPHS_DIR/Distributions/distribution_<scenario>.pdf`.
+#   * `print_confusion_matrices_per_source`: Logs per-dataset/per-family (`one-vs-rest`) confusion counts, `FPR`, `Recall`, and `Precision` so individual benign or C2 traffic sources can be audited separately.
+# * **End-to-end evaluation suite (`complete_test`):**
+#   * Evaluates 7 scenarios sequentially: `Clean`, `IDP_Dummy`, `APR_Delay`, `INP_Noise`, `IBP_Benign`, `Handshake_Morphing`, and `Full_Combined`.
+#   * **Crucial protocol rule:** Obfuscation is applied **exclusively to malicious test flows (`label == 1`)** at the raw packet level prior to normalization, while benign test flows retain their original features to measure false-positive stability accurately.
 
 # %%
+# ==============================================================================
+# PHASE 4: VISUALIZATION, PER-SOURCE DIAGNOSTICS & ROBUSTNESS BENCHMARK
+# ==============================================================================
+
 def plot_confusion_matrix(labels_np, probs_np, threshold, scenario_name):
-    """Generate and save the confusion matrix based on the calibrated threshold."""
+    """Generates and saves a PDF confusion matrix heatmap at the calibrated decision threshold."""
     preds = (np.array(probs_np) >= threshold).astype(int)
     labels = np.array(labels_np)
 
     cm = confusion_matrix(labels, preds, labels=[0, 1])
 
     plt.figure(figsize=(7, 5))
-    sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
-                xticklabels=['Benign (Pred)', 'Malicious (Pred)'],
-                yticklabels=['Benign (True)', 'Malicious (True)'],
-                annot_kws={"size": 14})
+    sns.heatmap(
+        cm,
+        annot=True,
+        fmt='d',
+        cmap='Blues',
+        xticklabels=['Benign (Pred)', 'Malicious (Pred)'],
+        yticklabels=['Benign (True)', 'Malicious (True)'],
+        annot_kws={"size": 14},
+    )
 
     plt.title(f'Confusion Matrix - {scenario_name}\n(Threshold: {threshold:.4f})', fontsize=14, fontweight='bold')
     plt.ylabel('True Class (Ground Truth)', fontsize=12)
     plt.xlabel('Model Predicted Class', fontsize=12)
     plt.tight_layout()
 
-    output_filename = f"confusion_matrix_{scenario_name}.png"
-    plt.savefig(os.path.join(GRAPHS_DIR, "ConfusionMatrices", output_filename), dpi=300)
+    output_filename = f"confusion_matrix_{scenario_name}.pdf"
+    plt.savefig(os.path.join(GRAPHS_DIR, "ConfusionMatrices", output_filename), dpi=300, format='pdf')
     plt.close()
     print(f"  [+] Confusion Matrix saved: {output_filename}")
 
 
-def plot_pr_curve(labels_np, probs_np, best_threshold, best_precision, best_recall, output_filename="pr_curve_calibration_SD.png"):
-    """Generates and saves the Precision-Recall curve."""
-    precision, recall, thresholds = precision_recall_curve(labels_np, probs_np)
+def _per_source_display_name(source_name):
+    """Maps internal traffic source identifiers to human-readable labels for logging."""
+    return {
+        'DohBenign': 'DoH benign',
+    }.get(source_name, source_name)
 
-    plt.figure(figsize=(8, 6))
-    plt.plot(recall, precision, color='navy', lw=2, label='PR Curve')
-    plt.plot(best_recall, best_precision, marker='o', markersize=8, color='red',
-                           label=f'Selected Threshold ({best_threshold:.3f})\nPrecision: {best_precision:.3f}, Recall: {best_recall:.3f}')
 
-    plt.title('Precision-Recall Curve (Calibration)', fontsize=14, fontweight='bold')
-    plt.xlabel('Recall (True Positive Rate)', fontsize=12)
-    plt.ylabel('Precision (Positive Predictive Value)', fontsize=12)
-    plt.legend(loc='lower left')
-    plt.grid(True, linestyle='--', alpha=0.7)
-    plt.tight_layout()
-    plt.savefig(os.path.join(GRAPHS_DIR, output_filename), dpi=300)
-    plt.close()
-    print(f"  [+] Plot saved: {output_filename}")
+def print_confusion_matrices_per_source(labels, probs, sources, threshold, scenario_name):
+    """
+    Prints per-source confusion matrix breakdowns (console log only, no plots) to inspect false-positive rates on individual benign sources and recall on individual malicious C2 families.
+    """
+    labels = np.asarray(labels, dtype=np.int64)
+    probs = np.asarray(probs, dtype=np.float64)
+    sources = np.asarray(sources, dtype=str)
+
+    if labels.shape[0] != probs.shape[0] or labels.shape[0] != sources.shape[0]:
+        print(
+            f"  [WARNING] Cannot print per-source confusion matrices for {scenario_name}: "
+            f"labels={labels.shape[0]}, probs={probs.shape[0]}, sources={sources.shape[0]}"
+        )
+        return
+
+    preds = (probs >= threshold).astype(np.int64)
+    benign_mask = labels == 0
+    malicious_mask = labels == 1
+    benign_sources = sorted({str(s) for s in sources[benign_mask]})
+    malicious_sources = sorted({str(s) for s in sources[malicious_mask]})
+
+    def _format_line(source_name, subset_mask):
+        y = labels[subset_mask]
+        p = preds[subset_mask]
+        if y.size == 0:
+            return f"    - {_per_source_display_name(source_name)}: no flows"
+        tn, fp, fn, tp = confusion_matrix(y, p, labels=[0, 1]).ravel()
+
+        # Compute source-specific correct/incorrect counts for the isolated source
+        if source_name in benign_sources:
+            # Benign source: evaluate negative class predictions (TN vs. FP)
+            source_correct = tn
+            source_wrong = fp
+        else:
+            # Malicious source: evaluate positive class predictions (TP vs. FN)
+            source_correct = tp
+            source_wrong = fn
+
+        fpr = fp / max(tn + fp, 1)
+        recall = tp / max(tp + fn, 1)
+        precision = tp / max(tp + fp, 1)
+
+        return (
+            f"    - {_per_source_display_name(source_name)}: "
+            f"TN={tn} FP={fp} FN={fn} TP={tp} | "
+            f"Source Correct={source_correct} Source Wrong={source_wrong} | "
+            f"FPR={fpr:.4f} Recall={recall:.4f} Precision={precision:.4f}"
+        )
+
+    print(f"  Per-source confusion matrices - {scenario_name} (threshold={threshold:.6f}):")
+
+    print("  Benign confusion matrices:")
+    if benign_sources:
+        for source_name in benign_sources:
+            subset_mask = ((labels == 0) & (sources == source_name)) | malicious_mask
+            print(_format_line(source_name, subset_mask))
+    else:
+        print("    - none")
+
+    print("  Malicious confusion matrices:")
+    if malicious_sources:
+        for source_name in malicious_sources:
+            subset_mask = benign_mask | ((labels == 1) & (sources == source_name))
+            print(_format_line(source_name, subset_mask))
+    else:
+        print("    - none")
 
 
 def plot_scenario_distributions(probs, labels, threshold, scenario_name):
-    """Generates 3 plots to analyze the probability distribution of a scenario."""
+    """Generates and saves a 3-panel PDF histogram of maliciousness scores for a test scenario."""
     probs = np.array(probs)
     labels = np.array(labels)
 
@@ -1724,501 +2611,459 @@ def plot_scenario_distributions(probs, labels, threshold, scenario_name):
     axs[2].grid(True, linestyle='--', alpha=0.5)
 
     plt.tight_layout()
-    output_filename = f"distribution_{scenario_name}.png"
-    plt.savefig(os.path.join(GRAPHS_DIR, "Distributions", output_filename), dpi=300)
+    output_filename = f"distribution_{scenario_name}.pdf"
+    plt.savefig(os.path.join(GRAPHS_DIR, "Distributions", output_filename), dpi=300, format='pdf')
     plt.close()
     print(f"  [+] Plot saved: {output_filename}")
 
 
-# Robustness evaluation with obfuscation strategies
-# Evaluates robustness by applying obfuscation strategies to the TEST set
-# Replicates the experiments in Section VI-E of the paper
-# 
-# CRITICAL: Obfuscation strategies are applied ONLY to malicious traffic at the RAW FLOW level BEFORE normalization. Benign traffic retains original features.
-# 
-# Pipeline per strategy:
-#  1. Apply obfuscation to raw malicious flows (CPU)
-#  2. Normalize the obfuscated flows (CPU, parallelized)
-#  3. Move to GPU and evaluate
-# 
-# Args:
-#  - model: Trained ARTSModel
-#  - flows: List of raw traffic flows
-#  - labels: List of labels (0=benign, 1=malicious)
-#  - normalization_stats: Mean/std statistics used to normalize raw flows
-#  - benign_pool: Pool of benign packet sequences for IBP strategy
-#  - handshake_pool: Pool of legitimate handshake profiles for the handshake-padding strategy
-#  - threshold: Probability threshold for positive-class prediction (default 0.5)
-#  - graph_dir: If not None, distribution plots and confusion matrices are generated for every
-#               strategy (mirroring run_phase4_plots_sensitivity.py)
-def complete_test(model, flows, labels, normalization_stats, benign_pool=None, handshake_pool=None, threshold=0.5, graph_dir=None):
-    device = next(model.parameters()).device                                                                                            # Get the device used for the training
-    use_cuda = device.type == "cuda"                                                                                                    # Select cuda if used in the training phase
-    
-    labels_gpu = torch.tensor(labels, dtype=torch.long, device=device)                                                                  # Move labels to GPU for evaluation
+def complete_test(
+    model,
+    flows,
+    labels,
+    normalization_stats,
+    benign_pool=None,
+    handshake_pool=None,
+    threshold=0.5,
+    graph_dir=None,
+    score_fn=None,
+    sources=None,
+):
+    """
+    Runs the full Phase 4 evaluation suite on the held-out test set across the unmodified baseline ('Clean') and 6 TLS 1.3 obfuscation scenarios ('IDP_Dummy', 'APR_Delay', 'INP_Noise', 'IBP_Benign', 'Handshake_Morphing', 'Full_Combined').
 
-    strategy_results = {}                                                                                                               # Per-strategy metrics (F1, recall, AUC) collected for persistence into the results pickle
+    CRITICAL: Obfuscation is applied ONLY to malicious flows (label == 1) at the raw packet level BEFORE normalization; benign flows remain unmodified.
 
-    # Helper function to apply obfuscation, build normalized flows, and evaluate for a given strategy
+    Args:
+        model (ARTSModel): Frozen trained ARTS model.
+        flows (Sequence[list[dict]]): Raw held-out test flows.
+        labels (Sequence[int]): Ground-truth binary labels (0 = benign, 1 = malicious).
+        normalization_stats (dict): Pre-computed log-mean/std normalization statistics.
+        benign_pool (Sequence[list[dict]], optional): Benign donor flows for IBP / Full_Combined.
+        handshake_pool (Sequence[list[int]], optional): Benign handshake profiles for HPO / Full_Combined.
+        threshold (float): Calibrated maliciousness threshold in [0, 1].
+        graph_dir (str, optional): When not None, generates PDF distribution plots and confusion matrices for every evaluated scenario under `GRAPHS_DIR`.
+        score_fn (callable): Required callable mapping a (B, K, 3) tensor to scores in [0, 1].
+        sources (Sequence[str], optional): Per-flow source identifiers for per-source reporting.
+
+    Returns:
+        dict[str, dict[str, float]]: Per-scenario metrics (`{'f1', 'recall', 'auc'}`).
+    """
+    device = next(model.parameters()).device
+    use_cuda = device.type == "cuda"
+    if score_fn is None:
+        raise ValueError("complete_test requires a score_fn (embeddings -> score)")
+
+    labels_gpu = torch.tensor(labels, dtype=torch.long, device=device)
+    strategy_results = {}
+
     def _obfuscate_and_eval(strategy_name, obfuscate_fn):
-        obfuscated_flows = []                                                                                                           # List of the obfuscated flows that needs to be evaluated for the current obfuscation strategy
-
-        # --- Obfuscation rule ---
-        #  - For each flow passed to the function, if it is a malcious one (label == 1) it is applyed the obfuscation strategy, otherwise it is left unchanged
-        #  - So only malicious flows are obfuscated, while benign flows are left unchanged to retain their original features and characteristics for evaluation
+        """Applies `obfuscate_fn` exclusively to malicious flows, normalizes, scores, and logs metrics."""
+        obfuscated_flows = []
         for i, flow in enumerate(flows):
-            if labels[i] == 1:  # Only obfuscate malicious traffic
+            if labels[i] == 1:  # Obfuscate only malicious traffic; keep benign flows intact
                 obfuscated_flows.append(obfuscate_fn(flow))
             else:
                 obfuscated_flows.append(flow)
-        # --- ---
-        normalized = precompute_normalized_flows(obfuscated_flows, normalization_stats, label=f"test-{strategy_name}")                  # Computations of the normalized flows for the obfuscated flows of the batch
-        normalized_gpu = normalized.to(device)                                                                                          # The computed normalized flows are sent to the device used for training
-        f1, recall, auc, probs_np = evaluate_behaviour_matrices(model, normalized_gpu, labels_gpu, threshold=threshold, return_probs=True)  # Evaluation of the model on the normalized flows computing F1 score, recall, and AUC based on the true labels and predicted probabilities for the positive class
-        strategy_results[strategy_name] = {'f1': float(f1), 'recall': float(recall), 'auc': float(auc)}                                # Persistence of the current strategy metrics for the results pickle
-        if graph_dir is not None:                                                                                                       # Generation of the distribution and confusion matrix plots for the current strategy
+
+        normalized = precompute_normalized_flows(obfuscated_flows, normalization_stats, label=f"test-{strategy_name}")
+        normalized_gpu = normalized.to(device)
+        f1, recall, auc, probs_np = evaluate_behaviour_matrices(
+            model, normalized_gpu, labels_gpu, threshold=threshold, return_probs=True, score_fn=score_fn
+        )
+        if sources is not None:
+            print_confusion_matrices_per_source(labels, probs_np, sources, threshold, strategy_name)
+        strategy_results[strategy_name] = {'f1': float(f1), 'recall': float(recall), 'auc': float(auc)}
+
+        if graph_dir is not None:
             labels_np = np.array(labels)
             plot_scenario_distributions(probs_np, labels_np, threshold, strategy_name)
             plot_confusion_matrix(labels_np, probs_np, threshold, strategy_name)
-        # Cleaning of the memory
+
         del normalized, normalized_gpu
         if use_cuda:
             torch.cuda.empty_cache()
 
-
-    # --- Test phase ------------------------------------------------------------------------
-    # For each test:
-    #  1. Are computed the normalized flows for the considered flows (obfuscated or not depending on the test)
-    #  2. The computed normalized flows are sent to the device used for training
-    #  3. The evaluation is run on the normalized flows by computing F1 score, recall, and AUC based on the true labels and predicted probabilities for the positive class
-    #  4. GPU memory is freed before the next test to avoid OOM issues when evaluating multiple obfuscation strategies sequentially on large datasets
-    
-    # 1. Test on clean data
+    # --- Sequential Scenario Evaluation ---
+    # 1. Clean baseline (no obfuscation)
     print("1. Standard Test (No Obfuscation):")
     normalized_clean = precompute_normalized_flows(flows, normalization_stats, label="test-clean")
     normalized_clean_gpu = normalized_clean.to(device)
-    f1, recall, auc, clean_probs_np = evaluate_behaviour_matrices(model, normalized_clean_gpu, labels_gpu, threshold=threshold, return_probs=True)  # Evaluation of the model on the clean flows computing F1 score, recall, and AUC based on the true labels and predicted probabilities for the positive class
-    strategy_results['Clean'] = {'f1': float(f1), 'recall': float(recall), 'auc': float(auc)}                                            # Persistence of the clean strategy metrics for the results pickle
+    f1, recall, auc, clean_probs_np = evaluate_behaviour_matrices(
+        model, normalized_clean_gpu, labels_gpu, threshold=threshold, return_probs=True, score_fn=score_fn
+    )
+    if sources is not None:
+        print_confusion_matrices_per_source(labels, clean_probs_np, sources, threshold, "Clean")
+    strategy_results['Clean'] = {'f1': float(f1), 'recall': float(recall), 'auc': float(auc)}
     if graph_dir is not None:
         clean_labels_np = np.array(labels)
         plot_scenario_distributions(clean_probs_np, clean_labels_np, threshold, "Clean")
         plot_confusion_matrix(clean_labels_np, clean_probs_np, threshold, "Clean")
     del normalized_clean, normalized_clean_gpu
-    
-    # 2. Test with dummy packets (IDP) — flow-level obfuscation
-    print("2. Test with IDP (Dummy Packets, q=0.3):")
-    _obfuscate_and_eval("IDP_Dummy", lambda f: obfuscate_flow_idp(f, q=0.3))
 
-    # 3. Test with Packet Rate Alteration (APR) — flow-level obfuscation
+    # 2. IDP (Inserting Dummy Packets)
+    print(f"2. Test with IDP (Dummy Packets, q={IDP_Q}):")
+    _obfuscate_and_eval("IDP_Dummy", lambda f: obfuscate_flow_idp(f, q=IDP_Q))
+
+    # 3. APR (Altered Packet Rate)
     print("3. Test with APR (Altered Packet Rate):")
     _obfuscate_and_eval("APR_Delay", obfuscate_flow_apr)
 
-    # 4. Test with Inserting Noise into each Packet (INP) — flow-level obfuscation
-    print("4. Test with INP (Noise Injection, p=0.5):")
-    _obfuscate_and_eval("INP_Noise", lambda f: obfuscate_flow_inp(f, p=0.5))
+    # 4. INP (Inserting Noise into Packets)
+    print(f"4. Test with INP (Noise Injection, p={INP_P}):")
+    _obfuscate_and_eval("INP_Noise", lambda f: obfuscate_flow_inp(f, p=INP_P))
 
-    # 5. Test inserting benign packets (IBP) — flow-level obfuscation
-    print("5. Test with IBP (Inserting Benign Packets, p=0.3):")
+    # 5. IBP (Inserting Benign Packets)
+    print(f"5. Test with IBP (Inserting Benign Packets, p={IBP_PB}):")
     if benign_pool:
-        _obfuscate_and_eval("IBP_Benign", lambda f: obfuscate_flow_ibp(f, benign_pool, p_b=0.3))
-    else:
-        print("  SKIPPED: No benign pool provided for IBP strategy")
+        _obfuscate_and_eval("IBP_Benign", lambda f: obfuscate_flow_ibp(f, benign_pool, p_b=IBP_PB))
 
-    # 6. Targeted Handshake Padding
+    # 6. HPO (Targeted Handshake Padding & Morphing)
     print("6. Test with Targeted Handshake Padding (Simulating fake cert size):")
     if handshake_pool:
         _obfuscate_and_eval("Handshake_Morphing", lambda f: obfuscate_flow_handshake_padding(f, handshake_pool))
     else:
         print("  SKIPPED: No handshake pool provided for targeted handshake padding")
 
-    # ---------------------------------------------------------------------------------------
-    
+    # 7. Full combined obfuscation (all strategies chained)
+    print("7. Test with FULL COMBINED Obfuscation (HPO + INP + IDP + IBP + APR):")
+    _obfuscate_and_eval(
+        "Full_Combined",
+        lambda f: obfuscate_flow_combined(f, benign_pool=benign_pool, handshake_pool=handshake_pool),
+    )
+
     # Cleanup
     del labels_gpu
     if use_cuda:
         torch.cuda.empty_cache()
 
-    return strategy_results                                                                                                            # Return of the per-strategy metrics for persistence into the results pickle
+    return strategy_results
 
 # %% [markdown]
-# # Main Execution Pipeline (4 Phases)
+# ## Main Execution Pipeline (4 Phases)
 # 
-# **Phase 1: Normalization Statistics Building**
-# - Extracts mean/std from background traffic (all benign datasets combined)
-# - Applies log-transformation for heavy-tail packet length/IAT distributions
-# - Z-score normalization across all flows
-# - Saves checkpoint for resumption
+# Orchestrates the end-to-end label-free training, benign-region discovery, threshold calibration, and adversarial robustness evaluation pipeline, isolating all outputs under run-specific `TrainedModel_<RUN_TAG>/` and `Data_<RUN_TAG>/` directories:
 # 
-# **Phase 2: Contrastive Pre-training**
-# - Input: ~2500 malicious (DoH + MetaSploit) + ~10000 benign (4:1 ratio)
-# - Architecture: DynamicBehaviourGenerator + Encoder + Projection head
-# - Loss: NT-Xent (Contrastive) loss with temperature=0.55
-# - Features: synchronous per-epoch recomputation of original+augmented views
-# - Output: Pre-trained encoder weights frozen for Phase 3
-# 
-# **Phase 3: Few-Shot Fine-tuning (100 Repetitions)**
-# - Input: N-shot per malicious class + 200 benign samples ("asymmetric" few-shot)
-# - Training: Only MLP encoder (0.1x lr) + classifier head (1x lr) unfrozen
-# - Loss: Focal Loss for class imbalance handling
-# - Per-repetition: Support/query split, train, evaluate on query set
-# - Saves progress after each rep for resumption on interruption
-# 
-# **Phase 4: Robustness & Zero-Day Evaluation**
-# - 6 obfuscation strategies on the dedicated never-seen test pool (10,000 benign + 2,000 malicious)
-# - The standard (no-obfuscation) scenario provides the zero-day generalisation evaluation
-# - Threshold calibration: PR-curve based (target precision 0.95+)
-# - All results saved with detailed statistics
+# * **Phase 1 - Normalization statistics & Training donor pools:**
+#   * Computes log-transformed ($\log(1 + x)$) Z-score statistics from the unlabeled `training_pool` (`benign + mixed malicious`) and persists them to `ARTS_dictionary.pkl`.
+#   * Extracts `worker_handshake_pool` and `worker_benign_pool` from `training_pool` for Phase 2 augmentation without relying on ground-truth benign labels.
+# * **Phase 2 - Label-free contrastive pre-training:**
+#   * Trains `ARTSModel` (`DynamicBehaviourGenerator` + `encoder_mlp` + `projection_head`) via symmetric NT-Xent loss on `training_pool` with synchronous per-epoch CPU pre-computation and mid-run checkpointing (`checkpoints/pretraining_latest.pt`), saving the pre-trained weights to `ARTS_pretrained.pth`.
+# * **Phase 3 - Label-free benign-region discovery & scoring:**
+#   * Freezes the encoder, extracts $512$-d L2-normalized embeddings for `training_pool` and the validation split, fits `BenignRegionScorer` (`gmm2_mean`) **once** on `training_pool` embeddings, and persists the fitted GMM state to `ARTS_scorer.pkl`.
+# * **Phase 4 - Threshold calibration, split export & robustness benchmark:**
+#   * **Phase 4a (Calibration):** Computes the decision threshold as the `1.0 - TARGET_FPR` quantile of the validation scores assigned to the benign GMM component, without consuming validation labels.
+#   * **Donor pools & Dataset export:** Builds Phase 4 attacker-simulation donor pools (`train_benign_pool`, or the cluster-discovered benign subset when `DONOR_REFINEMENT_FROM_CLUSTER` is enabled) and exports `Train.pkl`, `Val.pkl`, and `Test.pkl` to `Data_<RUN_TAG>/`.
+#   * **Phase 4b (Evaluation):** Evaluates `Clean` + 6 TLS 1.3 obfuscation scenarios on never-seen test flows via `complete_test`, saving `ARTS_model.pth` and `ARTS_results.pkl`.
 
 # %%
-# Helper method to obtain a pool of benign packet sequences from the background traffic for use in the IBP obfuscation strategy
-# Constructs a pool of benign packet sequences for the IBP strategy
-# 
-# Args:
-#  - background_traffic: List of flows (each flow is a list of packet dictionaries)
-#  - num_samples: Number of benign sequences to extract for the pool
-def build_benign_pool(background_traffic, num_samples=100):
-    benign_pool = []
-    
-    # Randomly sample flows from background traffic
-    # np.random.choice cannot handle ragged lists; use random.sample instead
-    sampled_flows = random.sample(background_traffic, k=min(num_samples, len(background_traffic)))
-    
-    for flow in sampled_flows:
-        # Extract a sequence of packets (could be the entire flow or a random fragment)
-        if len(flow) > 0:
-            start_idx = np.random.randint(0, max(1, len(flow) - 10)) # Pick a start that leaves room for up to 10 packets
-            end_idx = min(len(flow), start_idx + 10) # Sample up to 10 packets
-            benign_pool.append(flow[start_idx:end_idx])
-    
-    return benign_pool
+# ==============================================================================
+# MAIN EXECUTION PIPELINE (4 PHASES)
+# ==============================================================================
 
-def build_benign_handshake_pool(benign_flows, handshake_limit=8):
-    """
-    Extract exact packet length sequences from first 'handshake_limit' packets
-    of legitimate traffic flows. Creates a catalog of legitimate certificate sizes for morphing.
-    """
-    pool = []
-    for flow in benign_flows:
-        if len(flow) >= handshake_limit:
-            # Save handshake profile: list of packet lengths for traffic morphing
-            profile = [pkt['length'] for pkt in flow[:handshake_limit]]
-            pool.append(profile)
-    return pool
 
-# Main execution entry point
+# ==============================================================================
+# MAIN ENTRY POINT
+# ==============================================================================
 if __name__ == "__main__":
-    # Check if data is loaded
-    if not background_traffic or not pretrain_traffic or not labeled_flows or not labels:
-        print("ERROR: Data not loaded! Please run the dataset loading cell first")
+    # Verify that dataset splits from the data-loading cell are available
+    if not training_pool or not train_benign_pool or not val_benign_from_pool or not test_benign_from_pool:
+        print("ERROR: Dataset splits not loaded! Please run the dataset loading cell first")
         exit(1)
-    
+
+    base_dir = os.path.dirname(os.path.abspath(__file__)) if '__file__' in globals() else os.getcwd()
+
     print(f"{'='*60}")
-    print("Starting ARTS Training Pipeline (4-Phase)")
+    print("Starting ARTS Label-Free Training Pipeline (4-Phase)")
+    print(f"  RUN_TAG: {RUN_TAG}")
     print(f"{'='*60}\n")
 
-    # --- Specification of folders and other parameters for model saving, checkpoints, and results ---
-    model_dir = "TrainedModel"
+    # --- Tagged Folders and Artifact Paths (prevents cross-run overwrites) ---
+    model_dir = f"TrainedModel_{RUN_TAG}"
     checkpoint_dir = f"{model_dir}/checkpoints"
-    if not os.path.exists(model_dir):
-        os.makedirs(model_dir)
-    if not os.path.exists(checkpoint_dir):
-        os.makedirs(checkpoint_dir)
+    data_dir = os.path.join(base_dir, f"Data_{RUN_TAG}")
 
-    # Plot generation folders (Phase 4 robustness graphs)
+    os.makedirs(model_dir, exist_ok=True)
+    os.makedirs(checkpoint_dir, exist_ok=True)
+    os.makedirs(data_dir, exist_ok=True)
+
+    # Plot output directories (Phase 4 robustness figures)
     if ENABLE_PLOTS:
         os.makedirs(os.path.join(GRAPHS_DIR, "ConfusionMatrices"), exist_ok=True)
         os.makedirs(os.path.join(GRAPHS_DIR, "Distributions"), exist_ok=True)
         print(f"[*] Plot generation enabled. Graphs will be saved to: {GRAPHS_DIR}")
 
-    model_save_path = f"{model_dir}/ARTS_finetuned_best.pth"
-    pretrained_save_path = f"{model_dir}/ARTS_pretrained.pth"
-    dict_save_path = f"{model_dir}/ARTS_dictionary.pkl"
-    results_save_path = f"{model_dir}/ARTS_results.pkl"
-    fewshot_progress_path = f"{model_dir}/fewshot_progress.pkl"
-    pretrain_ckpt_path = f"{checkpoint_dir}/pretraining_latest.pt"
+    model_save_path = os.path.join(model_dir, "ARTS_model.pth")
+    pretrained_save_path = os.path.join(model_dir, "ARTS_pretrained.pth")
+    dict_save_path = os.path.join(model_dir, "ARTS_dictionary.pkl")
+    scorer_save_path = os.path.join(model_dir, "ARTS_scorer.pkl")
+    results_save_path = os.path.join(model_dir, "ARTS_results.pkl")
+    pretrain_ckpt_path = os.path.join(checkpoint_dir, "pretraining_latest.pt")
 
-    os.environ.setdefault("ARTS_PRETRAIN_CHECKPOINT", pretrain_ckpt_path)
-    # ------------------------------------------------------------------------------------------------
-    
-    # --- GPU informations logging ---
+    # Scope pre-training checkpoint path per run so concurrent jobs do not collide
+    os.environ["ARTS_PRETRAIN_CHECKPOINT"] = pretrain_ckpt_path
+
+    print(f"[*] Run tag: {RUN_TAG}")
+    print(f"[*] Model directory: {model_dir}")
+    print(f"[*] Data directory: {data_dir}")
+
+    # --- Hardware / GPU Diagnostics ---
     if torch.cuda.is_available():
         print(f"GPU: {torch.cuda.get_device_name(0)}")
         print(f"VRAM: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB")
     else:
         print("WARNING: No GPU detected, running on CPU")
-    # --------------------------------
-    
+
     # ===================================================================
-    # Phase 1: Build normalization statistics from ALL background traffic
+    # Phase 1: Normalization Statistics & Training Donor Pools
     # ===================================================================
     print(f"{'='*60}")
     print("Phase 1: Building normalization statistics")
-    print(f"  Background traffic: {len(background_traffic)} flows")
+    print(f"  Label-free training pool: {len(training_pool)} flows "
+          f"(benign={len(train_benign_pool)}, mixed malicious={len(train_malicious_mixed)})")
     print(f"{'='*60}")
-    # If a checkpoint exists for the normalization statistics, load it to save time
+
     if os.path.exists(dict_save_path):
         print(f"Normalization checkpoint found, loading: {dict_save_path}")
         with open(dict_save_path, 'rb') as f:
-            normalization_stats = pickle.load(f)                                                                                                    # Load the pre-computed normalization statistics from the checkpoint file to save time on recomputation in future runs
-    # Otherwise build the normalization statistics from the background traffic and save a checkpoint for future runs
+            normalization_stats = pickle.load(f)
     else:
-        normalization_stats = build_normalization_stats(background_traffic)                                                                         # Build normalization statistics from the background traffic
+        normalization_stats = build_normalization_stats(training_pool)
         with open(dict_save_path, 'wb') as f:
-            pickle.dump(normalization_stats, f)                                                                                                     # Save the normalization statistics to a checkpoint file for future runs
+            pickle.dump(normalization_stats, f)
         print(f"Normalization statistics checkpoint saved: {dict_save_path}")
 
-    print("Building benign handshake profile pool for Traffic Morphing...")
-    worker_handshake_pool = build_benign_handshake_pool(background_traffic, handshake_limit=8)
-    print(f"  Created {len(worker_handshake_pool)} legitimate handshake profiles for C2-aware augmentation")
-
-    print("Building benign packet donor pool for intelligent insertion...")
-    worker_benign_pool = build_benign_pool(background_traffic, num_samples=100)
-    print(f"  Created {len(worker_benign_pool)} benign donor flows for IBP obfuscation strategy")
-    # ===================================================================
+    # Build Phase 2 augmentation donor pools from the unlabeled `training_pool` (no benign-only leakage; contamination is bounded by MALICIOUS_MIX_FRACTION and donors only generate positive views of the same flow).
+    print("Building training donor pools from training_pool...")
+    worker_handshake_pool = build_benign_handshake_pool(training_pool, handshake_limit=8)
+    print(f"  Created {len(worker_handshake_pool)} training handshake profiles for C2-aware augmentation")
+    worker_benign_pool = build_benign_pool(training_pool, num_samples=100)
+    print(f"  Created {len(worker_benign_pool)} training benign donor flows for IBP augmentation")
 
     # ===================================================================
-    # Phase 2: Contrastive Pre-training
+    # Phase 2: Label-Free Contrastive Pre-Training
     # ===================================================================
     print(f"{'='*60}")
-    print("Phase 2: Contrastive Pre-training")
-    print(f"  Pre-training set: {len(pretrain_traffic)} flows")
+    print("Phase 2: Label-free contrastive pre-training")
+    print(f"  Training pool: {len(training_pool)} flows (no labels passed to the loss)")
+    print(f"  Max epochs: {PRETRAIN_MAX_EPOCHS} | batch: {PRETRAIN_BATCH_SIZE} | "
+          f"epoch flows: {EPOCH_TOTAL_FLOWS} ({(EPOCH_TOTAL_FLOWS // PRETRAIN_BATCH_SIZE) * PRETRAIN_BATCH_SIZE} used)")
     print(f"{'='*60}")
 
-    print(f"Phase 2b: Running contrastive pre-training")
-    # If a checkpoint exists for the pre-trained model, load it to save time
     if os.path.exists(pretrained_save_path):
         print(f"Pre-trained model checkpoint found, loading: {pretrained_save_path}")
-        pretrained_model = ARTSModel()                                                                                                     # Initialize a new instance of the ARTSModel architecture to load the pre-trained weights into it
-        pretrained_model.load_state_dict(torch.load(pretrained_save_path, map_location='cpu'))                                                      # Load the pre-trained model weights from the checkpoint file into the initialized ARTSModel instance, mapping the weights to CPU to ensure compatibility regardless of the device used for training
-    # Otherwise run the contrastive pre-training from scratch and save a checkpoint for future runs
+        pretrained_model = ARTSModel().to(DEVICE)
+        pretrained_model.load_state_dict(torch.load(pretrained_save_path, map_location=DEVICE))
     else:
-        print(f"Phase 2a: Running recycled pre-training over the remaining pre-training pools")
+        # Ground-truth IDs used strictly for per-epoch diagnostic logging
+        malicious_id_set = {id(flow) for flow in train_malicious_mixed}
         pretrained_model = run_contrastive_pretraining_with_recycling(
-            pretrain_benign_traffic,
-            pretrain_malicious_traffic,
+            training_pool,
             normalization_stats,
-            epochs=500,
-            batch_size=256,
+            epochs=PRETRAIN_MAX_EPOCHS,
+            batch_size=PRETRAIN_BATCH_SIZE,
+            malicious_id_set=malicious_id_set,
         )
-        torch.save(pretrained_model.state_dict(), pretrained_save_path)                                                                             # Save the state dictionary of the pre-trained model to a checkpoint file for future runs
+        torch.save(pretrained_model.state_dict(), pretrained_save_path)
         print(f"Pre-trained encoder checkpoint saved: {pretrained_save_path}")
 
-    # Cleanup GPU memory after pre-training phase before starting few-shot fine-tuning
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
     # ===================================================================
-    # Phase 3: Few-Shot Fine-tuning with New Attacks
+    # Phase 3: Label-Free Benign-Region Discovery & GMM Scoring
     # ===================================================================
     print(f"{'='*60}")
-    print("Phase 3: Few-Shot Fine-tuning (Asymmetric)")
+    print("Phase 3: Label-free benign-region discovery and scoring")
+    print(f"  Selected scoring method: {SCORING_METHOD}")
     print(f"{'='*60}")
-    print(f"Phase 3a: Pre-computing normalized flows for labeled data")
 
-    labeled_flows_normalized = precompute_normalized_flows(labeled_flows, normalization_stats, label="labeled")                                   # Pre-compute normalized flows for the labeled data
-    
-    # 100-repetition few-shot evaluation
-    # Paper Section VI-C: "each experiment is repeated 100 times and the average is taken"
-    print(f"Phase 3b: {N_REPETITIONS}-repetition few-shot evaluation (N={N_SHOT})")
-    print(f"  Labeled pool: {len(labeled_flows)} flows (benign={labels.count(0)}, malicious={labels.count(1)})")
-    print(f"  Support set: N={N_SHOT} per malicious source ({n_malicious_support_total} malicious total) + "
-          f"disaligned benign target ({n_benign_support_total}), Query set: rest\n")
-    
-    # Definition of lists and variables to track metrics across repetitions, best model state, and progress for potential resumption in case of interruptions during the few-shot fine-tuning phase
-    all_f1, all_recall, all_auc = [], [], []
-    best_f1 = -1.0
-    best_model_state = None
-    best_rep_idx = -1
-    start_rep = 0
+    # Assemble validation and test pools (labels used strictly for reporting/export)
+    val_flows = val_benign_from_pool + val_malicious_pool
+    val_labels = [0] * len(val_benign_from_pool) + [1] * len(val_malicious_pool)
+    test_flows = test_benign_from_pool + test_malicious_pool
+    test_labels = [0] * len(test_benign_from_pool) + [1] * len(test_malicious_pool)
+    test_sources = test_benign_sources + test_malicious_source_names
 
-    # If a checkpoint exists for the few-shot progress, load it to resume from the last completed repetition and save time by avoiding re-running completed repetitions in case of interruptions
-    if os.path.exists(fewshot_progress_path):
-        with open(fewshot_progress_path, 'rb') as f:
-            progress = pickle.load(f)
-        all_f1 = progress.get('f1_scores', [])
-        all_recall = progress.get('recall_scores', [])
-        all_auc = progress.get('auc_scores', [])
-        best_f1 = progress.get('best_f1', -1.0)
-        best_model_state = progress.get('best_model_state')
-        best_rep_idx = progress.get('best_rep_idx', -1)
-        start_rep = len(all_f1)
-        if start_rep > 0:
-            print(f"Resuming few-shot repetitions from rep {start_rep + 1}/{N_REPETITIONS}")
-    
+    embedding_scorer = BenignRegionScorer(SCORING_METHOD, model=pretrained_model, device=DEVICE)
 
-    pretrained_weights = pretrained_model.state_dict()                                                                                              # Get the state dictionary of the pre-trained model to use as a starting point for each repetition of few-shot fine-tuning, ensuring that the encoder weights are consistent across repetitions while allowing the classifier head to be retrained for each support set
+    print("Phase 3a: Embedding training_pool (fitting pool only)...")
+    training_embeddings = embedding_scorer.embed_flows(training_pool, normalization_stats, label="phase3-training")
+    print(f"  Training embeddings: {training_embeddings.shape}")
 
-    for rep in range(start_rep, N_REPETITIONS):                                                                                                     # Cycle through all the repetitions
-        # Each repetition uses a different random seed for reproducible N-shot selection
-        np.random.seed(rep)
-        random.seed(rep)
-        torch.manual_seed(rep)
-        if torch.cuda.is_available():
-            torch.cuda.manual_seed_all(rep)
-        
-        # Split labeled data by indices (efficient: just index into pre-computed Behaviour tensor)
-        support_idx, query_idx = get_n_shot_indices(
-            fewshot_sampling_labels,
-            n=N_SHOT,
-            benign_target=FEWSHOT_SUPPORT_BENIGN_TARGET,
-        )
-        
-        # Definition of support and query sets for the current repetition based on the obtained indices, with support flows and labels prepared for fine-tuning and query flows and labels moved to GPU for evaluation
-        support_flows_rep = [labeled_flows[i] for i in support_idx]
-        support_labels_rep = [labels[i] for i in support_idx]
-        query_flows_gpu = labeled_flows_normalized[query_idx].to(DEVICE)
-        query_labels_gpu = torch.tensor([labels[i] for i in query_idx], dtype=torch.long, device=DEVICE)
-        
-        # Deep copy of pre-trained model: encoder MLP re-adapted with reduced lr, classifier retrained
-        model_copy = ARTSModel().to(DEVICE)
-        model_copy.load_state_dict(pretrained_weights)
-        
-        # Suppress verbose per-epoch output during repetitions
-        with contextlib.redirect_stdout(io.StringIO()):
-            finetuned = run_supervised_finetuning(
-                model_copy, support_flows_rep, support_labels_rep, normalization_stats,
-                epochs=500, batch_size=min(32, len(support_idx)),
-                precomputed_flows=labeled_flows_normalized[support_idx]
-            )
-            f1, recall, auc,  = evaluate_behaviour_matrices(finetuned, query_flows_gpu, query_labels_gpu)
-        
-        # Track metrics for the current repetition and save progress after each repetition to allow resumption in case of interruptions
-        all_f1.append(f1)
-        all_recall.append(recall)
-        all_auc.append(auc)
-        
-        # Track best model state based on F1 score with a model state deep copy to ensure that it is not affected by subsequent fine-tuning repetitions
-        if f1 > best_f1:
-            best_f1 = f1
-            best_model_state = {k: v.detach().cpu().clone() for k, v in finetuned.state_dict().items()}
-            best_rep_idx = rep
+    print("Phase 3b: Embedding validation set...")
+    val_embeddings = embedding_scorer.embed_flows(val_flows, normalization_stats, label="phase3-validation")
+    print(f"  Validation embeddings: {val_embeddings.shape}")
 
-        # Save progress after each repetition to allow resumption
-        progress_payload = {
-            'f1_scores': all_f1,
-            'recall_scores': all_recall,
-            'auc_scores': all_auc,
-            'best_f1': best_f1,
-            'best_model_state': best_model_state,
-            'best_rep_idx': best_rep_idx,
-        }
-        with open(fewshot_progress_path, 'wb') as f:
-            pickle.dump(progress_payload, f)
-        
-        # Cleanup per-rep GPU memory
-        del query_flows_gpu, query_labels_gpu, finetuned, model_copy
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        
-        # Progress: print every 10 reps + first and last
-        if (rep + 1) % 10 == 0 or rep == 0 or rep == N_REPETITIONS - 1:
-            print(f"[Rep {rep+1:3d}/{N_REPETITIONS}] "
-                  f"F1={f1:.4f}, Recall={recall:.4f}, AUC={auc:.4f} | "
-                  f"Running avg: F1={np.mean(all_f1):.4f}±{np.std(all_f1):.4f}")
-    
-    # Summary statistics
-    print(f"{'='*60}")
-    print(f"Phase 3 Results over {N_REPETITIONS} repetitions (N={N_SHOT}-shot):")
-    print(f"{'='*60}")
-    print(f"F1:     {np.mean(all_f1):.4f} ± {np.std(all_f1):.4f}  (best: {max(all_f1):.4f} @ rep {np.argmax(all_f1)+1})")
-    print(f"Recall: {np.mean(all_recall):.4f} ± {np.std(all_recall):.4f}  (best: {max(all_recall):.4f})")
-    print(f"AUC:    {np.mean(all_auc):.4f} ± {np.std(all_auc):.4f}  (best: {max(all_auc):.4f})")
-    
-    # ===================================================================
-    # Phase 4: Robustness & Zero-Day Testing on the never-seen test pool
-    # ===================================================================
-    # Tests on data never seen before to verify real generalization capability
-    print(f"{'='*60}")
-    print("Phase 4: Robustness & Zero-Day Testing on never-seen data")
-    print(f"  Using best model from repetition {best_rep_idx + 1} (F1={best_f1:.4f})")
-    print(f"{'='*60}\n")
+    print("Phase 3c: Fitting the selected scorer on training_pool embeddings...")
+    scorer = fit_scorer_on_training_pool(pretrained_model, training_embeddings, SCORING_METHOD)
 
-    # Load the best model state from the few-shot fine-tuning phase to use for the robustness evaluation in Phase 4
-    if best_model_state is None:
-        raise RuntimeError("No best model state available after few-shot phase; cannot continue to Phase 4.")
-    best_model = ARTSModel().to(DEVICE)
-    best_model.load_state_dict(best_model_state)
+    # Compute validation scores (used for label-free calibration and AUC reporting)
+    val_scores = scorer.score_embeddings(val_embeddings).astype(np.float32)
 
-    # --- Phase 4a: Standard evaluation on the dedicated never-seen test pool ------------
-    print("Phase 4a: Robustness evaluation (obfuscation strategies)")
-    np.random.seed(0)                                                                                                                               # Fixed seed for reproducibility of the robustness evaluation, ensuring that the same never-seen test pool is used across different obfuscation strategies for a fair comparison of their impact on model performance
-
-    test_flows = test_benign_from_pool + test_malicious_pool                                                                                        # Definition of the complete never-seen test set composed of the reserved benign test pool and the never-seen malicious test pool, never used in pre-training, few-shot, or scoring during the repetitions
-    test_labels = [0] * len(test_benign_from_pool) + [1] * len(test_malicious_pool)                                                                # Definition of the corresponding labels for the never-seen test set with 0 for benign and 1 for malicious
-    print(f"  Never-seen test set: {len(test_flows)} flows "
-          f"(benign={len(test_benign_from_pool)}, malicious={len(test_malicious_pool)})")
-
-    # Calibration of decision threshold on the few-shot labeled pool
-    # Uses Precision-Recall curve to find threshold satisfying target precision (0.95+) with maximum recall
-    print("Calibrating decision threshold on Phase 3 labeled pool using PR-curve optimization")
-    calib_sams_gpu = labeled_flows_normalized.to(DEVICE)                                                                                            # Move pre-computed normalized flows to GPU for efficient evaluation during threshold calibration
-    calib_labels_gpu = torch.tensor(labels, dtype=torch.long, device=DEVICE)                                                                        # Move labels to GPU for efficient evaluation during threshold calibration
-    best_model.eval()                                                                                                                               # Best model found setted to evaluation mode for threshold calibration
-    calib_probs_list = []                                                                                                                           # List to accumulate predicted probabilities for the positive class during threshold calibration
-    # Evaluate in batches to avoid OOM during threshold calibration on the entire few-shot labeled pool
-    with torch.no_grad():
-        for i in range(0, len(labels), 256):
-            b = calib_sams_gpu[i:i + 256]                                                                                                           # Batch of normalized flows for current iteration during threshold calibration
-            # Forward pass with Automatic Mixed Precision for potential performance improvement on GPUs during threshold calibration
-            with torch.amp.autocast(device_type=DEVICE.type, enabled=USE_CUDA):
-                logits = best_model.forward_classifier(b)
-            p = torch.softmax(logits.float(), dim=1)[:, 1]                                                                                          # Predicted probabilities for the positive class (index 1) for the current batch during threshold calibration
-            calib_probs_list.append(p.cpu())                                                                                                        # Accumulation of predicted probabilities for positive class during threshold calibration by appending them to the calib_probs_list and moving them to CPU
-    calib_probs_np = torch.cat(calib_probs_list).numpy()                                                                                            # Concatenation of all positive class predicted probabilities during threshold calibration into a single numpy array for metric computation and threshold selection
-    calib_labels_np = np.array(labels)                                                                                                              # Conversion of labels to a numpy array for metric computation and threshold selection during threshold calibration
-
-    # Precision-first calibration is robust under heavy class imbalance
-    target_precision = float(os.getenv("ARTS_CALIB_TARGET_PRECISION", "0.95"))                                                            # Target precision for threshold calibration set via environment variable with a default of 0.95 to prioritize high precision in intrusion detection contexts where false positives can be costly and to ensure that the calibrated threshold is selected to achieve at least this level of precision on the few-shot labeled pool
-    min_threshold = float(os.getenv("ARTS_CALIB_MIN_THRESHOLD", "0.5"))                                                                    # Minimum threshold to consider during calibration set via environment variable with a default of 0.5 to ensure that the calibrated threshold is not set too low, which could lead to an excessive number of false positives, while still allowing for calibration to find an optimal threshold that meets the target precision requirement
-    # find_best_threshold function evaluates different thresholds to find the one that achieves the target precision on the few-shot labeled pool, returning the calibrated threshold and calibration details such as achieved precision, recall, F1 score, and counts of false positives and false negatives to inform the selection of the decision threshold for subsequent evaluations in Phase 4
-    calibrated_threshold, _calib_info = find_best_threshold(
-        calib_labels_np,
-        calib_probs_np,
-        target_precision=target_precision,
-        min_threshold=min_threshold,
-    )
-    # Deletion of calibration tensors and clearing of GPU memory after threshold calibration
-    del calib_sams_gpu, calib_labels_gpu
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-
-    # Logs of the obtained calibrated threshold and calibration details
-    print(f"  PR-calibrated threshold: {calibrated_threshold:.4f}")
+    d_val = scorer._log_odds(_normalize_embedding_rows(val_embeddings))
+    p_old = scorer.gmm.predict_proba(_normalize_embedding_rows(val_embeddings))[:, scorer.malicious_component]
+    non_sat = np.abs(d_val) < 30
+    if np.any(non_sat):
+        assert np.allclose(expit(d_val[non_sat]), p_old[non_sat], atol=1e-6)
     print(
-        "  Calibration details: "
-        f"method={_calib_info['method']}, "
-        f"target_precision={_calib_info['target_precision']:.4f}, "
-        f"precision={_calib_info['precision']:.4f}, "
-        f"recall={_calib_info['recall']:.4f}, "
-        f"F1={_calib_info['f1']:.4f}, "
-        f"FP={_calib_info['fp']}, FN={_calib_info['fn']}"
+        f"  [Sanity] logit_scale={scorer.logit_scale:.4f} | "
+        f"frac(|Delta|>16.6, float32 sat)={np.mean(np.abs(d_val) > 16.6):.3f} | "
+        f"unique val_scores={len(np.unique(val_scores))}/{len(val_scores)}"
     )
 
-    # Threshold calibration plots (mirrors run_phase4_plots_sensitivity.py Phase 4a)
+    try:
+        val_auc = float(roc_auc_score(val_labels, val_scores)) if len(np.unique(val_labels)) > 1 else 0.0
+        if np.isnan(val_auc):
+            val_auc = 0.0
+    except ValueError:
+        val_auc = 0.0
+    print(f"  Validation AUC ({SCORING_METHOD}): {val_auc:.4f}")
+
+    with open(scorer_save_path, 'wb') as f:
+        pickle.dump(scorer.state_dict(), f)
+    print(f"Fitted scorer state saved to: {scorer_save_path}")
+
+    del embedding_scorer
+    if USE_CUDA:
+        torch.cuda.empty_cache()
+
+    # ===================================================================
+    # Phase 4a: Label-Free Threshold Calibration on Validation Set
+    # ===================================================================
+    print(f"{'='*60}")
+    print("Phase 4a: Calibration on the DEDICATED VALIDATION SET")
+    print(f"  Label-free {CALIBRATION_MODE} calibration is applied.")
+    print(f"{'='*60}")
+
+    benign_region_scores = val_scores[val_scores < 0.5]  # Delta < 0: assigned to benign GMM component
+    if benign_region_scores.size >= 100:
+        calibrated_threshold = float(np.quantile(benign_region_scores, 1.0 - TARGET_FPR))
+    else:
+        calibrated_threshold = 0.5  # Fallback to native GMM decision boundary (Delta = 0)
+
+    flagged_val_share = float(np.mean(val_scores >= calibrated_threshold)) if val_scores.size else 0.0
+    print(
+        "  Selected calibration details: "
+        f"mode={CALIBRATION_MODE}, "
+        f"target_fpr={TARGET_FPR:.4f}, "
+        f"benign_region_flows={benign_region_scores.size}/{val_scores.size}, "
+        f"flagged_val_share={flagged_val_share * 100:.2f}%, "
+        f"threshold={calibrated_threshold:.6f}"
+    )
+
     if ENABLE_PLOTS:
-        plot_pr_curve(
-            calib_labels_np, calib_probs_np,
-            best_threshold=calibrated_threshold,
-            best_precision=_calib_info['precision'],
-            best_recall=_calib_info['recall']
-        )
-        plot_confusion_matrix(calib_labels_np, calib_probs_np, calibrated_threshold, "Calibration_Phase3")
+        plot_confusion_matrix(np.asarray(val_labels), val_scores, calibrated_threshold, "Calibration_Validation")
 
-    # Build benign pool for IBP obfuscation strategy
-    benign_pool = build_benign_pool(background_traffic, num_samples=100)
+    # ===================================================================
+    # Phase 4 Donor Pools (Legitimate Reference for Evasion Simulation)
+    # ===================================================================
+    if DONOR_REFINEMENT_FROM_CLUSTER:
+        training_scores = scorer.score_embeddings(training_embeddings)
+        refinement_threshold = calibrated_threshold
+        benign_donor_flows = [
+            flow for flow, score in zip(training_pool, training_scores)
+            if score < refinement_threshold
+        ]
+        donor_source = "cluster-discovered benign region"
+        if len(benign_donor_flows) < 32:
+            print(f"  WARNING: refined benign region too small ({len(benign_donor_flows)} flows); "
+                  "falling back to train_benign_pool")
+            benign_donor_flows = list(train_benign_pool)
+            donor_source = "train_benign_pool (fallback)"
+    else:
+        # Phase 4 simulates an attacker mimicking legitimate traffic, so donor pools are drawn from the clean benign training reference (`train_benign_pool`).
+        benign_donor_flows = list(train_benign_pool)
+        donor_source = "train_benign_pool (full benign training pool)"
 
-    wild_test_summary = complete_test(                                                                                                 # Robustness evaluation with obfuscation strategies on the never-seen test set using best model from few-shot fine-tuning phase with calibrated threshold for positive-class prediction and a benign pool for the IBP obfuscation strategy. The standard (no-obfuscation) scenario provides the zero-day generalisation evaluation on data never seen before. Returns the per-strategy metrics for persistence into the results pickle
-        best_model,
+    print(f"Building Phase 4 donor pools from {donor_source}...")
+    phase4_benign_pool = build_benign_pool(benign_donor_flows, num_samples=100)
+    phase4_handshake_pool = build_benign_handshake_pool(benign_donor_flows, handshake_limit=8)
+    print(f"  Created {len(phase4_benign_pool)} benign donor flows for IBP")
+    print(f"  Created {len(phase4_handshake_pool)} legitimate handshake profiles for handshake padding")
+
+    # ===================================================================
+    # Dataset Split Export (Data_<RUN_TAG>/Train.pkl, Val.pkl, Test.pkl)
+    # ===================================================================
+    print(f"{'='*60}")
+    print(f"Exporting dataset splits to disk ({data_dir})")
+    print(f"{'='*60}")
+
+    test_malicious_ms = list(test_malicious_pool)
+    val_malicious_ms = list(val_malicious_pool)
+
+    try:
+        train_path = os.path.join(data_dir, 'Train.pkl')
+        val_path = os.path.join(data_dir, 'Val.pkl')
+        test_path = os.path.join(data_dir, 'Test.pkl')
+
+        # 1. Training split (label-free pool + provenance metadata for audit/reproducibility)
+        train_data = {
+            'run_tag': RUN_TAG,
+            'malicious_mix_fraction': MALICIOUS_MIX_FRACTION,
+            'mix_seed': MIX_SEED,
+            'training_pool': training_pool,
+            'train_benign_pool': train_benign_pool,
+            'train_malicious_full': train_malicious_full,
+            'train_malicious_mixed': train_malicious_mixed,
+            'train_malicious_unused': train_malicious_unused,
+            'train_malicious_full_by_source': {'MetaSploit': train_malicious_full},
+            'mixed_per_source': {'MetaSploit': train_malicious_mixed},
+            'unused_per_source': {'MetaSploit': train_malicious_unused},
+            'normalization_stats': normalization_stats,
+        }
+
+        # 2. Validation split (used for threshold calibration and validation reporting)
+        val_data = {
+            'val_benign_from_pool': val_benign_from_pool,
+            'val_malicious_pool': val_malicious_pool,
+            'val_malicious_ms': val_malicious_ms,
+        }
+
+        # 3. Held-out test split (never-seen flows for final robustness evaluation)
+        test_data = {
+            'test_benign_from_pool': test_benign_from_pool,
+            'test_malicious_pool': test_malicious_pool,
+            'test_malicious_ms': test_malicious_ms,
+        }
+
+        with open(train_path, 'wb') as f:
+            pickle.dump(train_data, f)
+        with open(val_path, 'wb') as f:
+            pickle.dump(val_data, f)
+        with open(test_path, 'wb') as f:
+            pickle.dump(test_data, f)
+
+        print(f"  [+] Train split saved: {train_path}")
+        print(f"  [+] Validation split saved: {val_path}")
+        print(f"  [+] Test split saved: {test_path}")
+
+    except Exception as e:
+        print(f"  [-] Failed to save dataset splits: {e}")
+
+    # ===================================================================
+    # Phase 4b: Robustness Evaluation on Never-Seen Test Pool
+    # ===================================================================
+    print(f"{'='*60}")
+    print("Phase 4b: Robustness evaluation on never-seen flows")
+    print(f"  Test pool: {len(test_flows)} flows "
+          f"(benign={len(test_benign_from_pool)}, malicious={len(test_malicious_pool)})")
+    print(f"  Applied threshold ({CALIBRATION_MODE}): {calibrated_threshold:.6f}")
+    print(f"{'='*60}")
+
+    wild_test_summary = complete_test(
+        pretrained_model,
         test_flows,
         test_labels,
         normalization_stats,
-        benign_pool=benign_pool,
-        handshake_pool=worker_handshake_pool,
+        benign_pool=phase4_benign_pool,
+        handshake_pool=phase4_handshake_pool,
         threshold=calibrated_threshold,
         graph_dir=GRAPHS_DIR if ENABLE_PLOTS else None,
+        score_fn=scorer.score_batch,
+        sources=test_sources,
     )
 
-    # Print of the per-strategy metrics persisted into the results pickle as phase4_wild_test
     print(f"{'='*60}")
     print("Phase 4 per-strategy results (saved into ARTS_results.pkl):")
     print(f"{'='*60}")
@@ -2226,59 +3071,64 @@ if __name__ == "__main__":
         print(f"  {_name:20s}  F1={_metrics['f1']:.4f}  Recall={_metrics['recall']:.4f}  AUC={_metrics['auc']:.4f}")
 
     # ===================================================================
-    # Save trained model, dictionary, and results
+    # Save Trained Detector & Run Summary Results
     # ===================================================================
     print(f"{'='*60}")
-    print("Saving trained model and dictionary")
+    print("Saving model and results")
     print(f"{'='*60}\n")
 
-    torch.save(best_model_state, model_save_path)                                                                                                   # Save the best fine-tuned model to the specified path
-    print(f"Best fine-tuned model saved to: {model_save_path}")
+    torch.save(pretrained_model.state_dict(), model_save_path)
+    print(f"Detector encoder saved to: {model_save_path}")
 
-    torch.save(pretrained_model.state_dict(), pretrained_save_path)                                                                                 # Save the pre-trained model to the specified path
-    print(f"Pre-trained encoder saved to: {pretrained_save_path}")
-
-    # Save the constructed normalization statistics to the specified path
-    with open(dict_save_path, 'wb') as f:
-        pickle.dump(normalization_stats, f)
-    print(f"Normalization statistics saved to: {dict_save_path}")
-    
-    # Save per-repetition results for later analysis
     results = {
-        'n_repetitions': N_REPETITIONS,
-        'n_shot': N_SHOT,
-        'f1_scores': all_f1,
-        'recall_scores': all_recall,
-        'auc_scores': all_auc,
-        'f1_mean': np.mean(all_f1), 'f1_std': np.std(all_f1),
-        'recall_mean': np.mean(all_recall), 'recall_std': np.std(all_recall),
-        'auc_mean': np.mean(all_auc), 'auc_std': np.std(all_auc),
-        'best_rep': best_rep_idx,
-        'phase_config': {
-            'background_flows': len(background_traffic),
-            'pretrain_flows': len(pretrain_traffic),
-            'known_attack_types': list(pretrain_attack_summary.keys()),
-            'fewshot_attack_types': ['DoH', 'MetaSploit'],
+        'run_tag': RUN_TAG,
+        'config': {
+            'active_malicious_sources': ['MetaSploit'],
+            'malicious_mix_fraction': MALICIOUS_MIX_FRACTION,
+            'mix_seed': MIX_SEED,
+            'epoch_total_flows': EPOCH_TOTAL_FLOWS,
+            'pretrain_batch_size': PRETRAIN_BATCH_SIZE,
+            'pretrain_max_epochs': PRETRAIN_MAX_EPOCHS,
+            'scoring_method': SCORING_METHOD,
+            'calibration_mode': CALIBRATION_MODE,
+            'target_fpr': TARGET_FPR,
+            'donor_refinement_from_cluster': DONOR_REFINEMENT_FROM_CLUSTER,
+        },
+        'split_composition': {
+            'training_pool_flows': len(training_pool),
+            'train_benign_flows': len(train_benign_pool),
+            'train_malicious_full_flows': len(train_malicious_full),
+            'train_malicious_mixed_flows': len(train_malicious_mixed),
+            'train_malicious_unused_flows': len(train_malicious_unused),
+            'realized_malicious_share': n_malicious_mixed_total / max(len(training_pool), 1),
+            'available_malicious_by_source': {'MetaSploit': len(train_malicious_full)},
+            'mixed_per_source': {'MetaSploit': len(train_malicious_mixed)},
+            'unused_per_source': {'MetaSploit': len(train_malicious_unused)},
+            'val_benign_flows': len(val_benign_from_pool),
+            'val_malicious_flows': len(val_malicious_pool),
+            'test_benign_flows': len(test_benign_from_pool),
+            'test_malicious_flows': len(test_malicious_pool),
+        },
+        'phase3_scoring': {
+            'selected_method': SCORING_METHOD,
+            'validation_auc_selected': float(val_auc),
+        },
+        'phase4_calibration': {
+            'mode': CALIBRATION_MODE,
+            'target_fpr': TARGET_FPR,
+            'selected_threshold': float(calibrated_threshold),
         },
         'phase4_wild_test': {
-            'n_blocks': 1,
-            'benign_test_flows': len(test_benign_from_pool),
-            'malicious_test_flows': len(test_malicious_pool),
             'threshold': float(calibrated_threshold),
             'per_strategy': wild_test_summary,
         },
     }
     with open(results_save_path, 'wb') as f:
         pickle.dump(results, f)
-    print(f"Per-repetition results saved to: {results_save_path}")
-
-    # Cleanup of few-shot progress checkpoint after successful completion of all repetitions and saving of results
-    if os.path.exists(fewshot_progress_path):
-        os.remove(fewshot_progress_path)
-        print(f"Removed resume cache: {fewshot_progress_path}")
+    print(f"Results saved to: {results_save_path}")
 
     print(f"{'='*60}")
-    print("ARTS Training Pipeline Completed")
+    print("ARTS Label-Free Training Pipeline Completed")
     print(f"{'='*60}")
 
 

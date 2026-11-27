@@ -1,0 +1,58 @@
+module,param_name,value,f1,recall,auc
+C2-Aware Augmentation (Scale),scale (C2-Aware Activation Scale),0.0500,0.969380,0.973500,0.999357
+C2-Aware Augmentation (Scale),scale (C2-Aware Activation Scale),0.1500,0.969637,0.974000,0.999313
+C2-Aware Augmentation (Scale),scale (C2-Aware Activation Scale),0.2500,0.970149,0.975000,0.999278
+C2-Aware Augmentation (Scale),scale (C2-Aware Activation Scale),0.3500,0.969893,0.974500,0.999224
+C2-Aware Augmentation (Scale),scale (C2-Aware Activation Scale),0.5000,0.970917,0.976500,0.999013
+C2-Aware Augmentation (Scale),scale (C2-Aware Activation Scale),0.6500,0.970405,0.975500,0.999106
+C2-Aware Augmentation (Scale),scale (C2-Aware Activation Scale),0.7500,0.969893,0.974500,0.998813
+C2-Aware Augmentation (Scale),scale (C2-Aware Activation Scale),0.8500,0.969124,0.973000,0.998342
+C2-Aware Augmentation (Scale),scale (C2-Aware Activation Scale),0.9500,0.969893,0.974500,0.998040
+C2-Aware Augmentation (Scale),scale (C2-Aware Activation Scale),1.0000,0.969637,0.974000,0.997745
+IDP (Dummy Packets),q (Dummy Insertion Probability),0.0000,0.969380,0.973500,0.999466
+IDP (Dummy Packets),q (Dummy Insertion Probability),0.1000,0.969893,0.974500,0.999419
+IDP (Dummy Packets),q (Dummy Insertion Probability),0.2000,0.970149,0.975000,0.999380
+IDP (Dummy Packets),q (Dummy Insertion Probability),0.3000,0.970661,0.976000,0.999399
+IDP (Dummy Packets),q (Dummy Insertion Probability),0.4500,0.970149,0.975000,0.999427
+IDP (Dummy Packets),q (Dummy Insertion Probability),0.6000,0.970405,0.975500,0.999506
+IDP (Dummy Packets),q (Dummy Insertion Probability),0.7500,0.970917,0.976500,0.999505
+IDP (Dummy Packets),q (Dummy Insertion Probability),0.9000,0.970149,0.975000,0.999482
+IDP (Dummy Packets),q (Dummy Insertion Probability),1.0000,0.968867,0.972500,0.999511
+INP (Noise-Padding),p (Record Padding Probability),0.0000,0.969124,0.973000,0.999461
+INP (Noise-Padding),p (Record Padding Probability),0.1500,0.969124,0.973000,0.999461
+INP (Noise-Padding),p (Record Padding Probability),0.3000,0.969637,0.974000,0.999461
+INP (Noise-Padding),p (Record Padding Probability),0.4500,0.969893,0.974500,0.999467
+INP (Noise-Padding),p (Record Padding Probability),0.6000,0.970149,0.975000,0.999488
+INP (Noise-Padding),p (Record Padding Probability),0.7500,0.970661,0.976000,0.999492
+INP (Noise-Padding),p (Record Padding Probability),0.8500,0.970405,0.975500,0.999509
+INP (Noise-Padding),p (Record Padding Probability),1.0000,0.970661,0.976000,0.999545
+IBP (Benign Packets),p_b (Benign Burst Insertion Probability),0.0000,0.969124,0.973000,0.999461
+IBP (Benign Packets),p_b (Benign Burst Insertion Probability),0.1000,0.969637,0.974000,0.999403
+IBP (Benign Packets),p_b (Benign Burst Insertion Probability),0.2000,0.970405,0.975500,0.999387
+IBP (Benign Packets),p_b (Benign Burst Insertion Probability),0.3000,0.970405,0.975500,0.999435
+IBP (Benign Packets),p_b (Benign Burst Insertion Probability),0.4500,0.971429,0.977500,0.999530
+IBP (Benign Packets),p_b (Benign Burst Insertion Probability),0.6000,0.971684,0.978000,0.999562
+IBP (Benign Packets),p_b (Benign Burst Insertion Probability),0.7500,0.971429,0.977500,0.999575
+IBP (Benign Packets),p_b (Benign Burst Insertion Probability),0.9000,0.973214,0.981000,0.999616
+IBP (Benign Packets),p_b (Benign Burst Insertion Probability),1.0000,0.971939,0.978500,0.999598
+HPO (Handshake Morphing),multiplier of default HPO probabilities,0.0000,0.970149,0.975000,0.999501
+HPO (Handshake Morphing),multiplier of default HPO probabilities,0.1500,0.969893,0.974500,0.999419
+HPO (Handshake Morphing),multiplier of default HPO probabilities,0.3000,0.969893,0.974500,0.999381
+HPO (Handshake Morphing),multiplier of default HPO probabilities,0.4500,0.970405,0.975500,0.999227
+HPO (Handshake Morphing),multiplier of default HPO probabilities,0.6000,0.971429,0.977500,0.999264
+HPO (Handshake Morphing),multiplier of default HPO probabilities,0.7500,0.970917,0.976500,0.999177
+HPO (Handshake Morphing),multiplier of default HPO probabilities,0.9000,0.970149,0.975000,0.999070
+HPO (Handshake Morphing),multiplier of default HPO probabilities,1.0000,0.970405,0.975500,0.999264
+APR (Altered Packet Rate),Max IAT Scale Factor (x),1.0000,0.969124,0.973000,0.999461
+APR (Altered Packet Rate),Max IAT Scale Factor (x),2.0000,0.967066,0.969000,0.999226
+APR (Altered Packet Rate),Max IAT Scale Factor (x),4.0000,0.968353,0.971500,0.999273
+APR (Altered Packet Rate),Max IAT Scale Factor (x),6.0000,0.966808,0.968500,0.999202
+APR (Altered Packet Rate),Max IAT Scale Factor (x),9.0000,0.969637,0.974000,0.999293
+APR (Altered Packet Rate),Max IAT Scale Factor (x),12.0000,0.968096,0.971000,0.999247
+APR (Altered Packet Rate),Max IAT Scale Factor (x),15.0000,0.968353,0.971500,0.999265
+Full Combined (Global Activation),alpha (Combined Activation Factor),0.0000,0.969124,0.973000,0.999461
+Full Combined (Global Activation),alpha (Combined Activation Factor),0.2000,0.969637,0.974000,0.998962
+Full Combined (Global Activation),alpha (Combined Activation Factor),0.4000,0.969893,0.974500,0.998617
+Full Combined (Global Activation),alpha (Combined Activation Factor),0.6000,0.969637,0.974000,0.998217
+Full Combined (Global Activation),alpha (Combined Activation Factor),0.8000,0.970917,0.976500,0.998025
+Full Combined (Global Activation),alpha (Combined Activation Factor),1.0000,0.969637,0.974000,0.997424
