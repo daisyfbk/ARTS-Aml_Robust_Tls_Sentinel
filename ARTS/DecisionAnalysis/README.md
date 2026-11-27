@@ -4,14 +4,15 @@ Post-hoc analysis of the **two decision-critical components** of the label-free
 pipeline: the quantile threshold $\theta$ and the 2-component GMM scorer.
 
 **No model is retrained.** The scripts reload the frozen encoder and scorer
-produced by `../NewTemperatureAnalysis/TemperatureARTS.py` for the reference run
-`tau=0.15`, `ARTS_MIX_SEED=7`.
+produced by `../ARTS.py` with the default `TEMPERATURE = 0.15` and
+`ARTS_MIX_SEED = 7`.
 
 Nothing is executed automatically. Run the driver on the server when ready.
 
 ## Why this analysis exists
 
-The temperature sweep showed that F1/AUC are flat for $0.02\le\tau\le3$: $\tau$
+The temperature sweep showed that F1/AUC are stable in the usable region
+$0.02\le\tau\le0.15$ and degrade at $\tau = 3$ and $\tau = 10$: $\tau$
 is a training-loss parameter whose effect on the final decision is largely
 absorbed by the label-free quantile threshold. The final decision is instead
 
@@ -26,12 +27,12 @@ validation scores fall in the benign region.
 
 `ARTS.py` now scores flows as $s=\operatorname{expit}((\Delta-c)/k)$ from the
 GMM log-odds $\Delta$, with $k$ estimated label-free from the training pool, so
-the posteriors no longer saturate to 0/1 (reference run: $k\approx768$,
-$\theta\approx0.233$). This folder measures that operating point and the
+the scores no longer saturate to 0/1 (reference run: $k\approx693.6$,
+$\theta\approx0.2146$). This folder measures that operating point and the
 residual saturation, without using labels to choose either $\theta$ or the GMM
 setting. The reference artifacts must be regenerated with the aligned
-`TemperatureARTS.py`: scorer states older than the log-odds scaling are
-rejected by the driver.
+`../ARTS.py`: scorer states older than the log-odds scaling are rejected by the
+driver.
 
 ## Files
 
@@ -45,17 +46,19 @@ rejected by the driver.
 ## Reference artifacts
 
 ```
-../NewTemperatureAnalysis/TrainedModel_zerolabel_mix0.5_ms7_scgmm2_mean_t0p15/
+../TrainedModel_zerolabel_mix0.5_ms7_scgmm2_mean/
 ├── ARTS_model.pth
 ├── ARTS_dictionary.pkl
 └── ARTS_scorer.pkl
 ```
 
-The driver sets `ARTS_MIX_SEED=7` before importing `ARTS.py` and changes to the
-`ARTS/ARTS` directory so that the raw dataset paths (`../Dataset/Data/...`)
-resolve correctly. It asserts that `arts.RUN_TAG` equals the **base** tag
-`zerolabel_mix0.5_ms7_scgmm2_mean`; the `_t0p15` suffix is added only to name
-the reference artifacts on disk. If the check fails, stop and check the environment.
+These are the **base-tag** artifacts produced by the main `../ARTS.py` run, not
+the temperature-suffixed folders under `../NewTemperatureAnalysis/`. The driver
+sets `ARTS_MIX_SEED=7` before importing `ARTS.py` and changes to the `ARTS/`
+directory so that the raw dataset paths (`../Dataset/Data/...`) resolve
+correctly. It asserts that `arts.RUN_TAG` equals
+`zerolabel_mix0.5_ms7_scgmm2_mean`. If the check fails, stop and check the
+environment.
 
 Validation/test pools are rebuilt deterministically by `ARTS.py` with fixed
 local seeds 0 and 1. The never-seen test pool is **not** used by default
@@ -125,14 +128,14 @@ They never enter threshold calibration or GMM selection.
 | `Results/threshold_sweep.csv` | one row per alpha |
 | `Results/gmm_regcovar_sweep.csv` | one row per reg_covar |
 | `Results/analysis_metadata.json` | run tag, pool sizes, defaults, versions |
-| `Results/score_distribution.pdf` | validation posteriors with $\theta$ lines |
+| `Results/score_distribution.pdf` | validation scores with $\theta$ lines |
 | `Results/threshold_sweep.pdf` | F1/precision/recall and realized FPR vs alpha |
 | `Results/gmm_regcovar_sweep.pdf` | F1, realized FPR and saturation vs reg_covar |
 | `Results/decision_analysis.txt` | compact text summary |
 
 ## Sanity checks performed by the driver
 
-- `arts.RUN_TAG == BASE_RUN_TAG` (the `_t0p15` suffix is only an artifact name);
+- `arts.RUN_TAG == BASE_RUN_TAG`;
 - the default `reg_covar=1e-4` must reproduce the saved benign component and
   the reference $\theta$;
 - a warning is printed if the default GMM refit changes the component or theta.

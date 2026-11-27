@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-NewTemperatureOrchestrator.py
+TemperatureOrchestrator.py
 
 Simplified temperature robustness check for the fully label-free ARTS pipeline.
 
@@ -27,7 +27,7 @@ whole analysis is self-contained (it is a copy of the label-free trainer with
 with `../ARTS.py` when the training pipeline changes.
 
 Usage:
-    python NewTemperatureOrchestrator.py
+    python TemperatureOrchestrator.py
 
 Edit the constants below, then run on the server. Nothing is executed at import.
 """
@@ -50,7 +50,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BASE_DIR = HERE  # Self-contained: trainer, artifacts, results all live here.
 TRAINER = os.path.join(HERE, "TemperatureARTS.py")
 RESULTS_DIR = os.path.join(HERE, "Results")
-GRAPH_SCRIPT = os.path.join(HERE, "NewTemperatureGraph.py")
+GRAPH_SCRIPT = os.path.join(HERE, "TemperatureGraph.py")
 
 # ---------------------------------------------------------------------------
 # Configuration -- edit here, no CLI arguments

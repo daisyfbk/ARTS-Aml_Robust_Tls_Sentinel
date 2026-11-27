@@ -4,7 +4,7 @@ DecisionGraph.py
 
 Plots the outputs of DecisionOrchestrator.py:
 
-  * score_distribution.pdf   -- validation posteriors with the label-free theta;
+  * score_distribution.pdf   -- validation scores with the label-free theta;
   * threshold_sweep.pdf      -- F1/precision/recall and realized FPR vs TARGET_FPR;
   * gmm_regcovar_sweep.pdf   -- F1, realized FPR and saturation vs reg_covar;
   * decision_analysis.txt    -- compact text summary.

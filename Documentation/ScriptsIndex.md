@@ -1,25 +1,25 @@
 # Scripts index
 
-This page lists every executable script in the repository and where it is documented. Paths are relative to the repository root (`EnvironmentTLS/ARTS/`). All first-party documentation lives in `Documentation/`. The only other Markdown files are the root `README.md` and the untouched upstream `BaselinesEffectivenessCheck/Lucid/README.md`.
+This page lists the executable scripts in the repository and where they are documented. Paths are relative to the repository root. First-party documentation lives in `Documentation/`, with two analysis-specific READMEs inside their folders (`ARTS/NewTemperatureAnalysis/README.md`, `ARTS/NewDecisionAnalysis/README.md`). `BaselinesEffectivenessCheck/Lucid/README.md` is the upstream LUCID README.
 
 ## Active pipeline
 
-| Script | Role | Status | Documentation |
-|---|---|---|---|
-| `ARTS/ARTS.py` | Complete label-free training/evaluation pipeline | **Active entry point** | [Intro](Intro.md) and the six pipeline pages |
-| `ARTS/ARTS.ipynb` | Notebook copy of the same pipeline | Up to date, never executed (all cells have `execution_count: null`) | [Entry points](EntryPoints.md) |
+| Script | Role | Documentation |
+|---|---|---|
+| `ARTS/ARTS.py` | Complete label-free training/evaluation pipeline | [Intro](Intro.md) and the six pipeline pages |
+| `ARTS/runner.sh` | Runs the pipeline and all four analyses sequentially, writing one `.log` per script | [Entry points](EntryPoints.md) |
 
 ## Analysis drivers
 
-| Script | Role | Status | Documentation |
-|---|---|---|---|
-| `ARTS/AblationStudy/ARTS_ablation_study.py` | One-at-a-time ablation of 8 components | Up to date | [Ablation study](AblationStudy.md) |
-| `ARTS/Sensitivity/run_phase4_plots_sensitivity.py` | Phase 4 calibration, robustness and sensitivity sweeps | Up to date | [Sensitivity analysis](SensitivityAnalysis.md) |
-| `ARTS/NewTemperatureAnalysis/TemperatureARTS.py` | Vendored copy of `ARTS.py` with `--temperature`, one artifact set per `(tau, seed)` | Up to date | [Temperature analysis](TemperatureAnalysis.md) |
-| `ARTS/NewTemperatureAnalysis/NewTemperatureOrchestrator.py` | Runs the 5-point grid + 2 replicates as a robustness check | Up to date | [Temperature analysis](TemperatureAnalysis.md) |
-| `ARTS/NewTemperatureAnalysis/NewTemperatureGraph.py` | Log-x robustness plot (PNG + PDF) and text summary | Up to date | [Temperature analysis](TemperatureAnalysis.md) |
-| `ARTS/NewDecisionAnalysis/DecisionOrchestrator.py` | Post-hoc sweeps of the quantile threshold and GMM `reg_covar`, no retraining | Up to date | [Decision analysis](DecisionAnalysis.md) |
-| `ARTS/NewDecisionAnalysis/DecisionGraph.py` | Plots the threshold and GMM sweeps from the saved CSV files | Up to date | [Decision analysis](DecisionAnalysis.md) |
+| Script | Role | Documentation |
+|---|---|---|
+| `ARTS/AblationStudy/ARTS_ablation_study.py` | One-at-a-time ablation of 10 variants | [Ablation study](AblationStudy.md) |
+| `ARTS/Sensitivity/run_phase4_plots_sensitivity.py` | Phase 4 calibration, robustness and sensitivity sweeps | [Sensitivity analysis](SensitivityAnalysis.md) |
+| `ARTS/NewTemperatureAnalysis/TemperatureARTS.py` | Vendored copy of `ARTS.py` with `--temperature`, one artifact set per `(tau, seed)` | [Temperature analysis](TemperatureAnalysis.md) |
+| `ARTS/NewTemperatureAnalysis/NewTemperatureOrchestrator.py` | Runs the 5-point grid + 4 replicates (9 trainings) as a robustness check | [Temperature analysis](TemperatureAnalysis.md) |
+| `ARTS/NewTemperatureAnalysis/NewTemperatureGraph.py` | Log-x robustness plot (PNG + PDF) and text summary | [Temperature analysis](TemperatureAnalysis.md) |
+| `ARTS/NewDecisionAnalysis/DecisionOrchestrator.py` | Post-hoc sweeps of the quantile threshold and GMM `reg_covar`, no retraining | [Decision analysis](DecisionAnalysis.md) |
+| `ARTS/NewDecisionAnalysis/DecisionGraph.py` | Plots the threshold and GMM sweeps from the saved CSV files | [Decision analysis](DecisionAnalysis.md) |
 
 ## Dataset scripts
 
@@ -27,16 +27,20 @@ This page lists every executable script in the repository and where it is docume
 |---|---|---|
 | `Dataset/ArtsScriptDatasets/doh_script.py` | DoH PCAP $\rightarrow$ `DoHBenign-NonDoH_flows.pkl` | [Dataset scripts](DatasetScripts.md) |
 | `Dataset/ArtsScriptDatasets/ms_fromPCAP_script.py` | MetaSploit PCAP $\rightarrow$ `ms_flows.pkl` | [Dataset scripts](DatasetScripts.md) |
-| `Dataset/ArtsScriptDatasets/real_script.py` | Real PCAP $\rightarrow$ `realDataset_tls13_flows.pkl` | [Dataset scripts](DatasetScripts.md) |
+| `Dataset/ArtsScriptDatasets/real_script.py` | Real PCAP $\rightarrow$ `realDataset_tls13_flows.pkl` (output not committed) | [Dataset scripts](DatasetScripts.md) |
 | `Dataset/ArtsScriptDatasets/tranco_script.py` | Tranco PCAP $\rightarrow$ `TLS13_tranco_flows.pkl` | [Dataset scripts](DatasetScripts.md) |
 | `Dataset/ArtsScriptDatasets/cipherspectrum_script.py` | CipherSpectrum PCAP $\rightarrow$ three PKL files | [Dataset scripts](DatasetScripts.md) |
 | `Dataset/Analysis/analyzer.py` | Distribution report over all `.pkl` files in `Dataset/Data/` | [Dataset scripts](DatasetScripts.md) |
 
 ## Baselines
 
-| Script | Role | Status | Documentation |
-|---|---|---|---|
-| `BaselinesEffectivenessCheck/Barradas/C-BEHAV.py` | Decision Tree / Random Forest on the zero-label splits, 7 scenarios | Up to date | [Baselines](Baselines.md) |
-| `BaselinesEffectivenessCheck/Lucid/lucid_cnn.py` | LUCID CNN adapted to ARTS splits and robustness scenarios | Up to date | [Baselines](Baselines.md) |
-| `BaselinesEffectivenessCheck/Lucid/arts_obfuscations.py` | Local copy of the ARTS obfuscations used by LUCID | Up to date | [Baselines](Baselines.md) |
-| `BaselinesEffectivenessCheck/Lucid/util_functions.py` | LUCID preprocessing helpers | Up to date | [Baselines](Baselines.md) |
+| Script | Role | Documentation |
+|---|---|---|
+| `BaselinesEffectivenessCheck/Barradas/C-BEHAV.py` | Decision Tree / Random Forest on the ARTS splits, 7 scenarios | [Baselines](Baselines.md) |
+| `BaselinesEffectivenessCheck/Barradas/C-CERT.py` | Certificate-size surrogate with training residual augmentation, 7 scenarios | [Baselines](Baselines.md) |
+| `BaselinesEffectivenessCheck/Barradas/arts_obfuscations.py` | Shared module with the ARTS Phase 4 obfuscations and the scenario driver used by both Barradas baselines | [Baselines](Baselines.md) |
+| `BaselinesEffectivenessCheck/Barradas/04-C-BEHAV.ipynb` | Historical notebook of the reference C-BEHAV implementation (not part of the ARTS pipeline) | [Baselines](Baselines.md) |
+| `BaselinesEffectivenessCheck/Lucid/lucid_cnn.py` | LUCID CNN adapted to ARTS splits, augmented training and robustness scenarios | [Baselines](Baselines.md) |
+| `BaselinesEffectivenessCheck/Lucid/lucid_cnn_original.py` | Untouched upstream LUCID CNN | [Baselines](Baselines.md) |
+| `BaselinesEffectivenessCheck/Lucid/arts_obfuscations.py` | Literal copy of the ARTS Phase 4 obfuscations used by LUCID | [Baselines](Baselines.md) |
+| `BaselinesEffectivenessCheck/Lucid/util_functions.py` | LUCID preprocessing helpers | [Baselines](Baselines.md) |

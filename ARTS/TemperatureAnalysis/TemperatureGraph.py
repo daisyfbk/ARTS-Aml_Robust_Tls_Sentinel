@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-NewTemperatureGraph.py
+TemperatureGraph.py
 
-Plot the output of NewTemperatureOrchestrator.py as a robustness check.
+Plot the output of TemperatureOrchestrator.py as a robustness check.
 
 Design choices (different from the old TemperatureGraph.py):
   * x-axis is LOG scaled: the interesting region spans three orders of magnitude;
@@ -228,7 +228,7 @@ def main():
     rows = load_rows()
     if not rows:
         print("[GRAPH][ERROR] No temperature results found. "
-              "Run NewTemperatureOrchestrator.py first.")
+              "Run TemperatureOrchestrator.py first.")
         return
     make_plot(rows)
     write_text(rows)

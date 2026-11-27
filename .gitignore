@@ -11,12 +11,12 @@ ARTS/TrainedModel_zerolabel_mix0.5_ms7_scgmm2_mean
 ARTS/TrainingGraphs_zerolabel_mix0.5_ms7_scgmm2_mean
 
 # Decision analysis
-ARTS/NewDecisionAnalysis/Cache/
-ARTS/NewDecisionAnalysis/Results/
+ARTS/DecisionAnalysis/Cache/
+ARTS/DecisionAnalysis/Results/
 
 # Temperature Analysis
-ARTS/NewTemperatureAnalysis/TrainedModel_*/
-ARTS/NewTemperatureAnalysis/Results/
+ARTS/TemperatureAnalysis/TrainedModel_*/
+ARTS/TemperatureAnalysis/Results/
 
 # Sensitivity analysis
 ARTS/Sensitivity/Graphs/ConfusionMatrices/
@@ -37,3 +37,6 @@ Paper/
 
 # Real dataset's data
 Dataset/Data/realDataset/
+
+# Runner script
+ARTS/runner.sh

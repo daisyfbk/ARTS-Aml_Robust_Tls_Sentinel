@@ -24,7 +24,7 @@ Ground-truth labels are used ONLY for reporting the metrics and the realized
 FPR. They are never used to calibrate theta or to select reg_covar.
 
 Usage:
-    cd ARTS/NewDecisionAnalysis
+    cd ARTS/DecisionAnalysis
     python DecisionOrchestrator.py
 
 Nothing is executed at import.

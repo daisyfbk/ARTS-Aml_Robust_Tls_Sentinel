@@ -1,6 +1,6 @@
 # ARTS pipeline documentation
 
-This folder documents the scripts in this repository: `ARTS/ARTS.py`, its notebook copy `ARTS/ARTS.ipynb`, and the analysis and dataset drivers in the other folders.
+This folder documents the scripts in this repository: `ARTS/ARTS.py`, the analysis drivers under `ARTS/`, and the dataset and baseline drivers in the other folders.
 
 The detector is **fully label-free**: no label is passed to any loss or to the fitted scorer. Ground-truth labels exist only for the reserved validation/test pools and are used exclusively for reporting (AUC, confusion matrices) and for exporting the splits.
 
@@ -13,7 +13,7 @@ The detector is **fully label-free**: no label is passed to any loss or to the f
 | 0 - Setup | Load flows, reserve disjoint test/validation pools, build the label-free training stream, configure logging and `RUN_TAG` | module-level code - `_configure_reliable_file_logging_output()` |
 | 1 - Normalization | `log1p` + z-score statistics computed on the **mixed training pool**, flows converted to `(20, 3)` tensors | `build_normalization_stats`, `normalize_flow_features`, `precompute_normalized_flows` - Phase 1 of `__main__` |
 | 2 - Contrastive pre-training | NT-Xent (InfoNCE) loss on original/augmented views of the same flow, encoder is then frozen | `run_contrastive_pretraining_with_recycling`, `contrastive_loss`, `EarlyStopping` - Phase 2 of `__main__` |
-| 3 - Label-free scoring | Embed flows with the frozen encoder, fit a 2-component GMM on the training embeddings, score by malicious-component posterior | `BenignRegionScorer`, `fit_scorer_on_training_pool` - Phase 3 of `__main__` |
+| 3 - Label-free scoring | Embed flows with the frozen encoder, fit a 2-component GMM on the training embeddings, score by a logit-scaled transform of the GMM log-odds | `BenignRegionScorer`, `fit_scorer_on_training_pool` - Phase 3 of `__main__` |
 | 4 - Evaluation | Label-free benign-region quantile threshold, then 7 robustness scenarios on never-seen flows | Phase 4a of `__main__`, `complete_test` - Phase 4b of `__main__` |
 | 5 - Saving | Tagged model, scorer, stats, results and exported splits | final block of `__main__` |
 

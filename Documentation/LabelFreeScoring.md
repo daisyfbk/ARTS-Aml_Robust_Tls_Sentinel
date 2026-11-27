@@ -1,15 +1,15 @@
 # Label-free benign-region discovery and scoring (Phase 3)
 
-The encoder trained in Phase 2 is frozen and a two-component Gaussian Mixture Model is fitted once on its embeddings. The maliciousness score is the posterior probability of the malicious component. No traffic label is used in this step.
+The encoder trained in Phase 2 is frozen and a two-component Gaussian Mixture Model is fitted once on its embeddings. The maliciousness score is a label-free temperature-scaled transform of the GMM log-odds between the malicious and benign components. No traffic label is used in this step.
 
 Relevant code: `BenignRegionScorer` and its helper `_normalize_embedding_rows`, the factory `fit_scorer_on_training_pool`, and Phase 3 of `__main__`.
 
 ## Phase 3 at a glance
 
 1. **Embedding extraction** (Phases 3a-3c). The frozen encoder computes 512-dimensional embeddings for every flow in the training pool (benign traffic plus an unlabelled fraction of malicious traffic), the validation pool and the test pool.
-2. **Unsupervised clustering** (Phase 3d). A two-component Gaussian Mixture Model is fitted on the training-pool embeddings, splitting the latent space into a benign and a malicious region.HPO
+2. **Unsupervised clustering** (Phase 3d). A two-component Gaussian Mixture Model is fitted on the training-pool embeddings, splitting the latent space into a benign and a malicious region.
 3. **Component identification.** With the `gmm2_mean` heuristic, the global mean of all training embeddings is computed first: since benign traffic is the majority of the pool, this centroid points toward the benign region. The GMM centroid with the highest cosine similarity to it is selected as benign; the other is malicious.
-4. **Score computation.** For every flow, the maliciousness score is the posterior probability of belonging to the malicious component. The scorer is persisted as `TrainedModel_<RUN_TAG>/ARTS_scorer.pkl`.
+4. **Score computation.** For every flow, the maliciousness score is a temperature-scaled transform of the GMM log-odds between the malicious and benign components. The scorer is persisted as `TrainedModel_<RUN_TAG>/ARTS_scorer.pkl`.
 
 The validation AUC printed at the end of Phase 3 is a diagnostic computed from reserved labels; it does not influence fitting or the threshold chosen in [Phase 4](RobustnessWildTest.md).
 
@@ -59,6 +59,16 @@ self.benign_component = benign
 self.malicious_component = 1 - benign
 ```
 
+The scaling parameters are then estimated from the training embeddings without labels:
+
+```python
+delta_train = self._log_odds(H)
+self.logit_center = 0.0
+self.logit_scale = float(max(np.quantile(np.abs(delta_train), 0.999) / 6.0, 1e-6))
+```
+
+`_log_odds` is the difference of the GMM weighted log-probabilities of the two components; dividing by `logit_scale` keeps the resulting sigmoid out of its saturating `[0, 1]` tails.
+
 Diagonal covariance is used for numerical stability in 512 dimensions. The benign component is the one whose mean has the highest cosine similarity to the global mean (`gmm2_mean` heuristic). The component indices are printed by `fit_scorer_on_training_pool`.
 
 `SCORING_METHOD` is a configuration label (`gmm2_mean` by default). The current implementation of `fit()` always fits the 2-component diagonal GMM and applies this heuristic; the other methods listed in the source comments (`gmm2_majority`, `gmm2_entropy`, `kmeans2_*`, `lof`, `iforest`) are not wired into `fit_scorer_on_training_pool` in this version.
@@ -68,13 +78,14 @@ Diagonal covariance is used for numerical stability in 512 dimensions. The benig
 ```python
 def score_embeddings(self, embeddings):
     H = _normalize_embedding_rows(embeddings)
-    return self.gmm.predict_proba(H)[:, self.malicious_component]
+    z = (self._log_odds(H) - self.logit_center) / self.logit_scale
+    return expit(z)
 ```
 
 Higher values mean more malicious. `score_batch(normalized_batch)` embeds a normalized tensor and returns a float32 score tensor on the same device; `complete_test` requires it as its `score_fn` argument. `score_flows` applies the same operation chunk-wise to raw flows.
 
 ## 5. Persistence and cleanup
 
-`BenignRegionScorer.state_dict()` is a lightweight dictionary (method, component indices, global mean, fitted `GaussianMixture`, `target_fpr`) saved to `TrainedModel_<RUN_TAG>/ARTS_scorer.pkl` in Phase 3 of `__main__`. `embedding_scorer` is then deleted and CUDA cache cleared.
+`BenignRegionScorer.state_dict()` is a lightweight dictionary (method, component indices, global mean, fitted `GaussianMixture`, `logit_center`, `logit_scale` and `target_fpr`) saved to `TrainedModel_<RUN_TAG>/ARTS_scorer.pkl` in Phase 3 of `__main__`. `embedding_scorer` is then deleted and CUDA cache cleared.
 
 The results pickle records the Phase 3 validation AUC under `phase3_scoring.validation_auc_selected`.

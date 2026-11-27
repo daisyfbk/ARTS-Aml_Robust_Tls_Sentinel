@@ -7,20 +7,20 @@ This page documents the **post-hoc decision analysis** in `ARTS/NewDecisionAnaly
 | `DecisionOrchestrator.py` | Loads the reference artifacts, caches embeddings, sweeps the threshold and `reg_covar`, writes CSV/JSON summaries and launches the plot script |
 | `DecisionGraph.py` | Produces the score-distribution and sweep plots from the saved CSV files |
 
-The driver reuses the encoder, normalization statistics and scorer saved by the temperature analysis at `tau = 0.15`, seed `7`:
+The driver reuses the encoder, normalization statistics and scorer saved by the main `ARTS.py` run (`TEMPERATURE = 0.15`, `ARTS_MIX_SEED = 7`):
 
 ```
-ARTS/NewTemperatureAnalysis/TrainedModel_zerolabel_mix0.5_ms7_scgmm2_mean_t0p15/
+ARTS/TrainedModel_zerolabel_mix0.5_ms7_scgmm2_mean/
 ```
 
-It sets `ARTS_MIX_SEED=7` before importing `ARTS.py` and changes to `ARTS/ARTS` so the raw dataset paths (`../Dataset/Data/...`) resolve correctly. The sanity check compares `arts.RUN_TAG` with the **base** tag `zerolabel_mix0.5_ms7_scgmm2_mean`; the `_t0p15` suffix is only the artifact name written by the vendored trainer.
+These are the base-tag artifacts, not the temperature-suffixed folders under `ARTS/NewTemperatureAnalysis/`. It sets `ARTS_MIX_SEED=7` before importing `ARTS.py` and changes to `ARTS/` so the raw dataset paths (`../Dataset/Data/...`) resolve correctly. The sanity check compares `arts.RUN_TAG` with `zerolabel_mix0.5_ms7_scgmm2_mean`. The saved reference values are `logit_scale ≈ 693.6` and `theta ≈ 0.2146` at `TARGET_FPR = 0.01`.
 
 ```bash
-cd ARTS/NewTemperatureAnalysis
-python NewTemperatureOrchestrator.py   # only if the reference artifacts are missing
-cd ../NewDecisionAnalysis
+cd ARTS/NewDecisionAnalysis
 python DecisionOrchestrator.py
 ```
+
+Rerun `ARTS/ARTS.py` first if these reference artifacts are missing.
 
 ## Configuration
 
@@ -38,9 +38,9 @@ python DecisionOrchestrator.py
 
 ## What is computed
 
-For each `alpha` in `TARGET_FPR_VALUES`: `theta_alpha = Q_{1-alpha}(S_B)` with `S_B = {s in s_val : s < 0.5}` (the scores assigned to the benign GMM component), plus F1, precision, recall, AUC, the realized FPR `FP/(FP+TN)` on validation, the number of flagged flows and the fraction of posteriors numerically equal to 0 or 1.
+For each `alpha` in `TARGET_FPR_VALUES`: `theta_alpha = Q_{1-alpha}(S_B)` with `S_B = {s in s_val : s < 0.5}` (the scores assigned to the benign GMM component), plus F1, precision, recall, AUC, the realized FPR `FP/(FP+TN)` on validation, the number of flagged flows and the fraction of scores numerically equal to 0 or 1 (residual saturation).
 
-For each `reg_covar`: a GMM refit on cached training embeddings, benign-component re-identification, validation scores, `theta` at `alpha = 0.01`, F1/AUC/realized FPR and posterior-saturation statistics.
+For each `reg_covar`: a GMM refit on cached training embeddings, benign-component re-identification, validation scores, `theta` at `alpha = 0.01`, F1/AUC/realized FPR and score-saturation statistics.
 
 Ground-truth labels are used **only for reporting** metrics and realized FPR. They never enter threshold calibration or scorer selection; this is a descriptive analysis, not parameter tuning. The benign subset is chosen by the fitted scorer, not by labels. With the current reference artifacts the nominal 1% target is not necessarily the realized FPR, which is why the realized value is reported explicitly.
 
@@ -51,7 +51,7 @@ Ground-truth labels are used **only for reporting** metrics and realized FPR. Th
 | `ARTS/NewDecisionAnalysis/Results/threshold_sweep.csv` | one row per alpha |
 | `ARTS/NewDecisionAnalysis/Results/gmm_regcovar_sweep.csv` | one row per `reg_covar` |
 | `ARTS/NewDecisionAnalysis/Results/analysis_metadata.json` | base and reference run tags, pool sizes, defaults, versions |
-| `ARTS/NewDecisionAnalysis/Results/score_distribution.pdf` | validation posteriors with the `theta` lines (generated only when the score cache is available) |
+| `ARTS/NewDecisionAnalysis/Results/score_distribution.pdf` | validation scores with the `theta` lines (generated only when the score cache is available) |
 | `ARTS/NewDecisionAnalysis/Results/threshold_sweep.pdf` | F1/precision/recall and realized FPR versus alpha |
 | `ARTS/NewDecisionAnalysis/Results/gmm_regcovar_sweep.pdf` | F1, realized FPR and saturation versus `reg_covar` |
 | `ARTS/NewDecisionAnalysis/Results/decision_analysis.txt` | compact text summary |

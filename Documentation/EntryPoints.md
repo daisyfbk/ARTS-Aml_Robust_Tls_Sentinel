@@ -2,7 +2,7 @@
 
 ## `ARTS/ARTS.py` - the pipeline
 
-Run it from the `ARTS/` directory because paths such as `../Dataset/...` are resolved relative to the script's own location:
+Run it from the `ARTS/` directory because dataset paths such as `../Dataset/...` are resolved relative to the working directory:
 
 ```bash
 cd ARTS
@@ -13,9 +13,27 @@ It executes the whole label-free pipeline: setup, normalization, contrastive pre
 
 Configuration is via environment variables (`ARTS_MALICIOUS_MIX_FRACTION`, `ARTS_MIX_SEED`, `ARTS_PRETRAIN_EPOCHS`, `ARTS_TARGET_FPR`, `ARTS_AUG_PROB_MIN/MAX`, `ARTS_DONOR_REFINEMENT_FROM_CLUSTER`, `ARTS_PRETRAIN_CHECKPOINT`) - See [Setup](Setup.md).
 
-## `ARTS/ARTS.ipynb` - notebook copy
+## `ARTS/runner.sh` - sequential driver
 
-A cell-based copy of the same pipeline. It was updated together with `ARTS.py` and remains aligned (same 40 functions/classes, same constants, scorer and `benign_region_quantile` calibration), but all 20 code cells have `execution_count: null` and empty outputs: **no run is recorded**. Use it for inspection or interactive experimentation - use `ARTS.py` for reproducible runs.
+Runs `ARTS.py` and then the four analysis drivers (temperature, decision, ablation and sensitivity) in order, writing a `.log` file next to each script. Launch it from `ARTS/`:
+
+```bash
+cd ARTS
+bash runner.sh
+```
+
+Use the individual commands below when only one analysis is needed.
+
+## Analysis drivers
+
+```bash
+cd ARTS/NewTemperatureAnalysis && python NewTemperatureOrchestrator.py
+cd ../NewDecisionAnalysis && python DecisionOrchestrator.py
+cd ../AblationStudy && python ARTS_ablation_study.py
+cd ../Sensitivity && python run_phase4_plots_sensitivity.py
+```
+
+See [temperature](TemperatureAnalysis.md), [decision](DecisionAnalysis.md), [ablation](AblationStudy.md) and [sensitivity](SensitivityAnalysis.md) for configuration and outputs.
 
 ## Configuration sweeps
 

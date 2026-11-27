@@ -1,6 +1,8 @@
 import os
 import pickle
 import random
+from pathlib import Path
+
 import numpy as np
 
 from sklearn.utils import shuffle
@@ -22,7 +24,11 @@ from arts_obfuscations import (
 # ==============================================================================
 # 1. CONFIGURAZIONE E PATH DEGLI SPLIT DI ARTS
 # ==============================================================================
-DATA_DIR = "/home/elia-fbk/FBK/EnvironmentTLS/ARTS/ARTS/Data_zerolabel_mix0.5_ms7_scgmm2_mean"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DATA_DIR = os.environ.get(
+    "ARTS_SPLITS_DIR",
+    str(REPO_ROOT / "ARTS" / "Data_zerolabel_mix0.5_ms7_scgmm2_mean"),
+)
 TRAIN_PKL = os.path.join(DATA_DIR, "Train.pkl")
 VAL_PKL = os.path.join(DATA_DIR, "Val.pkl")
 TEST_PKL = os.path.join(DATA_DIR, "Test.pkl")

@@ -21,9 +21,10 @@ results (all nine runs regenerated after the alignment with `../ARTS.py`) are:
 - `tau = 3`: Clean F1 0.7095 although AUC is still 0.9907;
 - `tau = 10`: strong degradation (Clean F1 0.6537, AUC 0.9355), not a full collapse.
 
-The summary also reports the mean F1 over the 6 obfuscation scenarios and the
-`Full_Combined` F1: they track Clean F1 inside the usable region (e.g. at
-`tau = 0.15` they are 0.9655 and 0.9662), but diverge at the extremes.
+The summary also reports the mean F1 over the 6 non-Clean scenarios and the
+`Full_Combined` F1: they track Clean F1 inside the usable region (e.g. for
+`tau = 0.15`, seed 7, they are 0.9655 and 0.9662; over the three seeds the CSV
+reports 0.9660 and 0.9656), but diverge at the extremes.
 
 The old design (19-point screening + 23-point refinement in `[0.40, 1.50]`) spent
 most of its runs in a region that is no longer informative after the GMM

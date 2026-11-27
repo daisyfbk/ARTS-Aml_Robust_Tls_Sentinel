@@ -300,7 +300,7 @@ _configure_reliable_file_logging_output()
 # 1. LOAD BENIGN DATASETS
 # ==============================================================================
 # Resolve the Dataset directory from this file's location. The trainer is
-# vendored in NewTemperatureAnalysis/, which is a sibling of ARTS.py under
+# vendored in TemperatureAnalysis/, which is a sibling of ARTS.py under
 # ARTS/ARTS/, so two dirname() levels reach the ARTS/ repository root.
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
@@ -3162,7 +3162,7 @@ if __name__ == "__main__":
         pickle.dump(results, f)
     print(f"Results saved to: {results_save_path}")
 
-    # Compatibility record consumed by NewTemperatureOrchestrator.py.
+    # Compatibility record consumed by TemperatureOrchestrator.py.
     clean_metrics = val_test_summary['Clean']
     clean_f1 = float(clean_metrics['f1'])
     clean_auc = float(clean_metrics['auc'])

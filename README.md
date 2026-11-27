@@ -1,190 +1,164 @@
-# ARTS - AML Robust TLS Sentinel
+# ARTS — AML Robust TLS Sentinel
 
-Implementation of **ARTS**, a malicious C2 detector on TLS 1.3 encrypted traffic based on contrastive learning with a Transformer-based Dynamic Behaviour Matrix.
+ARTS is a **fully label-free** detector of malicious command-and-control (C2) traffic over TLS 1.3. It uses only observable flow metadata — packet length, inter-arrival time (IAT) and direction of the first 20 TLS records — and requires no packet decryption.
 
-The approach is accompanied by an effectiveness check of two classical baselines (C-BEHAV and C-CERT), which motivates ARTS, and includes systematic sensitivity and temperature hyperparameter analyses.
+No ground-truth label enters normalization, contrastive pre-training, scoring or threshold calibration. Labels exist only on reserved validation/test pools, where they are used to report metrics.
+
+The repository also contains:
+
+- an effectiveness check of three classical detectors (C-BEHAV, C-CERT, LUCID) on the same splits and obfuscation scenarios;
+- sensitivity, temperature-robustness, post-hoc decision and ablation analyses;
+- PCAP-to-PKL dataset converters, with licensing and citation notes;
+- the LaTeX sources of the related paper.
 
 ---
 
-## Approach Overview
-
-ARTS detects malicious command-and-control (C2) traffic over TLS 1.3 by learning behavioural representations from raw packet metadata (length, inter-arrival time, direction). Since TLS 1.3 encrypts the handshake, traditional deep-packet inspection is ineffective; ARTS instead leverages the fact that C2 traffic exhibits distinctive patterns in packet sizes, timing, and direction that persist even under encryption.
+## Method
 
 ### Architecture
 
-The model is composed of three modules:
+1. **Dynamic Behaviour Generator** — linear projection `3 → 32 → 100` (GELU + LayerNorm), sinusoidal positional encoding and 4 Transformer layers (10 heads, dropout 0.1), producing a contextual behaviour matrix of shape `(20, 100)`.
+2. **Encoder MLP** — global max pooling over the 20 record positions, then `Linear(100 → 512)`, LayerNorm, ReLU and Dropout(0.2). The 512-d embedding is L2-normalized.
+3. **Projection head** — `Linear(512 → 256) → ReLU → Linear(256 → 128)`, used only during contrastive pre-training and discarded before scoring.
+4. **Benign-region scorer** — a 2-component diagonal Gaussian mixture fitted once on the training embeddings. The benign component is identified by the `gmm2_mean` heuristic (centroid closest to the global mean under the benign-majority assumption). The score is `expit((log-odds − logit_center) / logit_scale)`, with the scale fitted label-free to avoid posterior saturation.
+5. **Decision rule** — flag a flow when `score ≥ θ`, where `θ` is the `(1 − TARGET_FPR)` quantile of validation scores assigned to the benign component (`s < 0.5`), with `TARGET_FPR = 0.01`.
 
-1. **Dynamic Behaviour Generator** - A Transformer encoder with positional encoding that projects the 3 raw packet features into a 100-dimensional embedding space for each of the first 20 packets, producing a contextual *Behaviour Matrix* of shape `[20, 100]`.
+### Pipeline
 
-2. **Encoder MLP** - A single fully-connected projection (100→512) followed by LayerNorm, ReLU and Dropout(0.2), that processes the Behaviour Matrix after global max pooling into a deep 512-dim representation.
-
-3. **Classifier Head** - A fully connected layer trained during few-shot fine-tuning for binary classification (benign vs. malicious).
-
-A fourth module, the **Projection Head**, is used only during contrastive pre-training to map the encoder representations into the InfoNCE space; it is discarded before few-shot fine-tuning.
-
-### Training Pipeline
-
-The training follows 4 phases:
-
-| Phase | Description | Data |
+| Phase | What happens | Stable entry point |
 |---|---|---|
-| **1 - Normalization** | Compute mean/std of packet length and IAT from benign background traffic | All benign training flows |
-| **2 - Contrastive Pre-training** | Unsupervised InfoNCE loss; learn representations where augmented views of the same flow are pulled together and different flows are pushed apart | 4:1 benign-to-malicious ratio per epoch (~10k benign, ~2.5k malicious per block) |
-| **3 - Few-Shot Fine-tuning** | Train classifier head (and encoder at 0.1× LR) on N=25 labeled samples per class + 200 benign disaligned support, repeated 100 times | Support set from held-out labeled pool |
-| **4 - Robustness Evaluation** | Threshold calibration (target precision ≥ 0.95), baseline test, and augmented tests with 5 obfuscation strategies | 10k benign + ~2k malicious test flows |
+| 0 — Setup | Load flows, reserve disjoint test/validation pools, build the label-free training stream, configure logging and `RUN_TAG` | module-level code in `ARTS/ARTS.py` |
+| 1 — Normalization | `log1p` + z-score statistics computed on the mixed training pool; flows become `(20, 3)` tensors | `build_normalization_stats`, `normalize_flow_features`, `precompute_normalized_flows` |
+| 2 — Contrastive pre-training | Symmetric NT-Xent (InfoNCE) loss on original/augmented views of the same flow; encoder then frozen | `run_contrastive_pretraining_with_recycling`, `contrastive_loss` |
+| 3 — Label-free scoring | Embed flows with the frozen encoder, fit the 2-component GMM, compute logit-scaled scores | `BenignRegionScorer`, `fit_scorer_on_training_pool` |
+| 4 — Calibration and evaluation | Benign-region quantile threshold, then 7 scenarios on never-seen flows | `complete_test` |
+| 5 — Saving | Tagged model, scorer, statistics, results and exported splits | final block of `__main__` |
 
-### Augmentation Strategies
+Data pools: 10,000 benign + 2,000 MetaSploit flows for test, the same for validation, and all remaining benign flows plus 50% of the remaining MetaSploit flows (seed 7) for training. The malicious share in training is used only to contaminate the stream; the scorer is never told which flows were mixed.
 
-Two classes of augmentation are used:
+### Augmentation and obfuscation
 
-**Training-time augmentations** (applied during contrastive pre-training to create positive pairs):
-- **APR** (Altered Packet Rate) - IAT jitter by a random factor in [0.5, 1.5], activation probability 0.30
-- **INP** (Inserting Noise into each Packet) - Perturb length by ±50 bytes and IAT by ±0.01 s, activation probability 0.30
-- **IBP** (Inserting Benign Packets) - Insert packets sampled from benign flows, activation probability 0.20
+Training-time augmentation (raw packets, before normalization) uses a protocol-aware C2-aware base view plus handshake morphing (HPO), IDP, APR, INP and IBP. A per-batch activation probability is drawn from `U[0.75, 1.0]`; configured maxima are `IDP_Q = 0.45`, `INP_P = 0.75`, `IBP_PB = 0.45` and APR IAT factors in `[0.05, 12.0]`.
 
-**Inference-time obfuscations** (applied to malicious flows during robustness evaluation to simulate an adaptive attacker):
-- **IDP** (Intelligent Dummy Packets) - Flow-level dummy packet insertion (q=0.3)
-- **APR** (Altered Packet Rate) - Packet rate alteration / IAT delay (random factor in [0.5, 1.5])
-- **INP** (Inserting Noise into each Packet) - Perturb packet length and IAT (p=0.5)
-- **IBP** (Inserting Benign Packets) - Insert packets sampled from benign flows (p_b=0.3)
-- **Handshake Morphing** - Targeted handshake packet size padding to benign profiles
+Evaluation applies seven scenarios to the never-seen test pool; obfuscations touch malicious flows only:
 
-C2-aware augmentation (traffic morphing + dummy insertion) is applied to every flow during contrastive pre-training, and is also used as a **test-time** obfuscation during the ARTS robustness evaluation (Phase 4). The same obfuscations are used to probe the classical baselines in `BaselineEffectivenessCheck/` (`test_cbehav_augmentation.py` and `test_ccert_augmentation.py`), where they cause a clean-to-obfuscated collapse that motivates ARTS.
+`Clean` · `IDP_Dummy` · `APR_Delay` · `INP_Noise` · `IBP_Benign` · `Handshake_Morphing` · `Full_Combined`
 
-### Hyperparameter Selection
+### Key configuration
 
-- **Temperature τ = 0.55**: Selected via a three-phase grid search (log-spaced screening over [0.01, 10.0], refinement over [0.40, 1.50], and statistical significance testing). τ = 0.55 is the statistically best configuration (F1=0.9602, AUC=0.9915), confirmed via Friedman and Wilcoxon tests.
+| Parameter | Default |
+|---|---|
+| `K` / `HANDSHAKE_LIMIT` | 20 / 8 |
+| `TEMPERATURE` | 0.15 |
+| `MALICIOUS_MIX_FRACTION` / `MIX_SEED` | 0.5 / 7 |
+| `PRETRAIN_MAX_EPOCHS` | 150 |
+| `EPOCH_TOTAL_FLOWS` / `PRETRAIN_BATCH_SIZE` | 12,500 / 256 (12,288 used with `drop_last`) |
+| `SCORING_METHOD` | `gmm2_mean` |
+| `CALIBRATION_MODE` / `TARGET_FPR` | `benign_region_quantile` / 0.01 |
+| `RUN_TAG` | `zerolabel_mix0.5_ms7_scgmm2_mean` |
 
-- **Augmentation thresholds**: Determined via parametric sensitivity analysis sweeping each parameter over [0.1, 0.9]. APR and INP are stable across the full range (selected q=0.30). IBP shows degradation at p_b ≥ 0.30 (selected conservative p_b=0.20).
+Most thresholds can be overridden with `ARTS_*` environment variables; see [Setup](Documentation/Setup.md).
+
+### Results and analyses
+
+- Final run: validation AUC `0.9995`, calibrated threshold `θ ≈ 0.2146` (`logit_scale ≈ 693.6`). On the never-seen test pool, F1 ranges from `0.9762` to `0.9790` across the seven scenarios; the clean F1 is `0.9767`. The label-trained Barradas baselines drop to F1 ≤ 0.45 under handshake morphing and ≤ 0.32 under the combined attack.
+- [Temperature robustness](Documentation/TemperatureAnalysis.md): 5 temperatures (`0.01, 0.02, 0.15, 3, 10`) and 9 trainings. `τ = 0.15` is a representative default, not an argmax; no significance test is used.
+- [Sensitivity](Documentation/SensitivityAnalysis.md): a 10 × 5 activation/intensity grid plus one-at-a-time per-module sweeps, on validation by default.
+- [Decision analysis](Documentation/DecisionAnalysis.md): post-hoc sweeps of `θ` and GMM `reg_covar`, with encoder and scorer frozen.
+- [Ablation study](Documentation/AblationStudy.md): 10 one-at-a-time variants (no contrastive pre-training, no Transformer, no encoder MLP, no C2-aware/HPO/data-zone augmentation, two unimodal scorers, fixed threshold).
 
 ---
 
-## Repository Structure
+## Repository layout
 
-```
+```text
 .
-├── ARTS/                          # Core model: training + all analyses
-│   ├── ARTS.py                    # Main training script (Phases 1–4)
-│   ├── ARTS.ipynb                 # Interactive training notebook
-│   ├── TrainingGraphs/            # Confusion matrices, distributions, PR curve
-│   ├── PostTrainAnalysis/
-│   │   ├── DistributionAnalysis/  # Few-shot run metrics (AUC/F1/recall)
-│   │   ├── ErrorAnalysis/         # Error breakdown: CSV, summary, graphs
-│   │   ├── FewShotResultsAnalysis # Few-shot repetitions (AUC/F1/recall)
-│   │   └── TrainingLossAnalysis/  # Contrastive loss during pre-training
-│   ├── Sensitivity/               # Augmentation parameter sweep (0.1–0.9)
-│   │   └── Graphs/                # {ConfusionMatrices, Distributions, Sensitivity}/
-│   └── TemperatureAnalysis/       # Temperature τ selection (grid search + tests)
-│       └── temperature_sensitivity_analysis.{png,txt}  # Plot + results
-│
-├── BaselineEffectivenessCheck/    # Baseline failure under obfuscation → motivates ARTS
-│   ├── C-BEHAV_train.py / C-CERT_train.py
-│   ├── test_cbehav_augmentation.py / test_ccert_augmentation.py
-│   ├── Data/                      # Pre-made shared DoH-only splits (Train/Test.pkl)
-│   └── Graphs/                    # CMs + distributions per baseline
-│
+├── ARTS/                              # Label-free pipeline and analyses
+│   ├── ARTS.py                        # Main entry point
+│   ├── AblationStudy/                 # 10-variant ablation driver
+│   ├── DecisionAnalysis/              # Threshold and GMM refit sweeps
+│   ├── TemperatureAnalysis/           # Temperature robustness check
+│   ├── Sensitivity/                   # Phase 4 sensitivity sweeps
+│   ├── Data_<RUN_TAG>/                # Exported Train/Val/Test splits
+│   └── TrainingGraphs_<RUN_TAG>/      # Confusion matrices and distributions
+├── BaselinesEffectivenessCheck/
+│   └── Barradas/                      # C-BEHAV.py, C-CERT.py, shared obfuscations
 ├── Dataset/
-│   ├── readme.md
-│   ├── ScriptDatasets/            # PCAP/CSV → .pkl converters
-│   ├── Analysis/                  # analyzer.py + PieChart + ResultTable
-│   └── Data/                      # Committed .pkl datasets
-│       └── DoH/ ms/ tranco/ cipherspectrum/ CSTNet/ IoT/
-│
-└── Documentation/                 # Guides (setup, training, normalization…)
+│   ├── ArtsScriptDatasets/            # PCAP → PKL converters (require tshark)
+│   ├── Analysis/                      # Distribution report generator
+│   └── Data/                          # Processed PKL files (RealDataset is local only)
+└── Documentation/                     # Detailed guides
 ```
 
 ---
 
-## Reproducing the Experiments
+## Getting started
 
 ### Prerequisites
 
-- Python 3.8+
-- NVIDIA GPU with CUDA recommended
-- Install dependencies:
-  ```bash
-  pip install -r requirements.txt
-  ```
+- Python 3.8+, `pip install -r requirements.txt`;
+- `tshark` on `PATH` only if you need to regenerate the `.pkl` files from raw PCAPs;
+- TensorFlow for the LUCID baseline;
+- an NVIDIA GPU with CUDA is recommended for training.
 
-### Step 1 - Dataset Preparation
+The processed `.pkl` datasets are committed except for the RealDataset portion, which cannot be redistributed. See [Dataset scripts](Documentation/DatasetScripts.md) for raw-data placement, converters and the required dataset citations.
 
-Place raw PCAP/CSV files as described in `Dataset/readme.md`, then run the conversion scripts:
+### Train ARTS
 
-```bash
-cd Dataset/ScriptDatasets
-python doh_script.py
-python ms_script.py
-python real_script.py
-python tranco_script.py
-python cipherspectrum_script.py
-python CSTNet_Script.py
-cd ../..
-```
-
-This populates `Dataset/Data/` with the `.pkl` files used by all training scripts.
-
-### Step 2 - Hyperparameter Selection (Optional, already conducted)
-
-Before training the final model, the temperature and augmentation thresholds must be determined. These analyses can be run on a pre-trained model checkpoint to evaluate the impact of each parameter.
-
-**Temperature analysis** (three-phase selection: log-spaced screening over [0.01, 10.0], refinement over [0.40, 1.50], Friedman/Wilcoxon significance testing):
-```bash
-cd ARTS/TemperatureAnalysis
-python TemperatureOrchestrator.py    # Three-phase temperature selection (screening + refinement + statistical tests)
-python TemperatureGraph.py           # Aggregate results and generate the sensitivity plot
-cd ../..
-```
-The results identify τ = 0.55 as the optimal value (statistically best configuration).
-
-**Sensitivity analysis** (sweep augmentation parameters over [0.1, 0.9]):
-```bash
-cd ARTS/Sensitivity
-python run_phase4_plots_sensitivity.py
-cd ../..
-```
-This maps the performance curve of each augmentation strategy and justifies the chosen thresholds: APR = 0.30, INP = 0.30, IBP = 0.20.
-
-These values are already set as defaults in the training scripts.
-
-### Step 3 - Train ARTS
+Run from the `ARTS/` directory, because the dataset paths in `ARTS.py` are relative (`../Dataset/...`):
 
 ```bash
 cd ARTS
 python ARTS.py
-cd ..
 ```
 
-This trains the ARTS model through all 4 phases using the selected hyperparameters, saves the model to `TrainedModel/`, and produces plots in `TrainingGraphs/`.
+Outputs are written to `TrainedModel_<RUN_TAG>/`, `Data_<RUN_TAG>/`, `TrainingGraphs_<RUN_TAG>/` and `ARTS.log` inside `ARTS/`. The full pipeline can also be launched together with every analysis via `bash runner.sh` from `ARTS/`.
 
-### Step 4 - Baseline Effectiveness Check (Training)
-
-The `BaselineEffectivenessCheck/` folder contains self-contained scripts that share the same pre-made dataset splits. They show that classical detectors recognize clean traffic but fail once it is obfuscated, which motivates ARTS. Note that the protocol is **DoH-only**: the shared splits hold only DoH benign and DoH malicious flows (MetaSploit and the other benign sources are disabled), so `Data/Test.pkl` holds 10k benign + 2,000 DoH malicious test flows. `Data/Train.pkl` and `Data/Test.pkl` are used unchanged in both the clean and the obfuscated scenario.
+Individual analyses (each documented in its own folder or in `Documentation/`):
 
 ```bash
-cd BaselineEffectivenessCheck
-python C-BEHAV_train.py       # Train Decision Tree / Random Forest on behavioural features
-python C-CERT_train.py        # Train Decision Tree / Random Forest on certificate size
-cd ..
+cd ARTS/NewTemperatureAnalysis && python NewTemperatureOrchestrator.py
+cd ../NewDecisionAnalysis && python DecisionOrchestrator.py
+cd ../AblationStudy && python ARTS_ablation_study.py
+cd ../Sensitivity && python run_phase4_plots_sensitivity.py
 ```
 
-### Step 5 - Baseline Effectiveness Check (Obfuscated Evaluation)
+### Baseline effectiveness check
+
+Baselines consume the splits exported by ARTS. By default they read `ARTS/Data_zerolabel_mix0.5_ms7_scgmm2_mean` relative to the repository root; override it with `ARTS_SPLITS_DIR` (or `-s/--splits_dir` for LUCID).
 
 ```bash
-cd BaselineEffectivenessCheck
-python test_cbehav_augmentation.py       # C-BEHAV vs C2-aware augmentation
-python test_ccert_augmentation.py        # C-CERT vs certificate padding
-cd ..
+python BaselinesEffectivenessCheck/Barradas/C-BEHAV.py
+python BaselinesEffectivenessCheck/Barradas/C-CERT.py
+
+python BaselinesEffectivenessCheck/Lucid/lucid_cnn.py --train --train_mode augmented --aug_malicious_ratio 0.5
+python BaselinesEffectivenessCheck/Lucid/lucid_cnn.py -r -m ./output/20t-3n-<run-tag>-LUCID.h5
 ```
+
+See [Baselines](Documentation/Baselines.md) for feature definitions, adapted training protocols and output files.
 
 ---
+
+## Documentation
+
+Core pipeline: [overview](Documentation/Intro.md) · [setup](Documentation/Setup.md) · [normalization](Documentation/Normalization.md) · [contrastive pre-training](Documentation/ContrastivePretraining.md) · [label-free scoring](Documentation/LabelFreeScoring.md) · [robustness evaluation](Documentation/RobustnessWildTest.md) · [results and artifacts](Documentation/ResultsSaving.md).
+
+Scripts and analyses: [scripts index](Documentation/ScriptsIndex.md) · [entry points](Documentation/EntryPoints.md) · [ablation](Documentation/AblationStudy.md) · [sensitivity](Documentation/SensitivityAnalysis.md) · [temperature](Documentation/TemperatureAnalysis.md) · [decision](Documentation/DecisionAnalysis.md) · [dataset scripts](Documentation/DatasetScripts.md) · [baselines](Documentation/Baselines.md).
+
+Analysis-specific notes: [temperature README](ARTS/NewTemperatureAnalysis/README.md) · [decision README](ARTS/NewDecisionAnalysis/README.md).
+
+---
+
 ## Acknowledgements
 
-If you are using ARTS's code for scientific research, please cite the related paper in your manuscript as follows:
+If you use ARTS's code for scientific research, please cite the related paper:
 
-E. Ziviani, S. Manfredi, R. Germenia e R. Doriguzzi-Corin, "Beyond the Handshake: C2 Detection in TLS 1.3,", 2026.
+E. Ziviani, S. Manfredi, R. Germenia, and R. Doriguzzi-Corin, "Beyond the Handshake: C2 Detection in TLS 1.3," 2026.
+
+When using the processed datasets, also preserve the citations listed in [Dataset scripts](Documentation/DatasetScripts.md).
 
 This work was supported by Ministero delle Imprese e del Made in Italy (IPCEI Cloud DM 27 giugno 2022 - IPCEI-CL-0000007) and European Union (Next Generation EU).
 
 ## License
 
-The code is released under the Apache License, Version 2.0.
+The code is released under the Apache License, Version 2.0. Dataset-derived files remain subject to their own licenses; see [Dataset scripts](Documentation/DatasetScripts.md).
