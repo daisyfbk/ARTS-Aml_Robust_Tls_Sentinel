@@ -40,3 +40,15 @@ Dataset/Data/realDataset/
 
 # Runner script
 ARTS/runner.sh
+
+# Experiment results (graphs/tables/metrics/summaries) - do not commit
+ARTS/Sensitivity/Graphs/
+ARTS/TemperatureAnalysis/temperature_robustness.*
+ARTS/TemperatureAnalysis/temperature_robustness_summary.csv
+
+# Generated experiment data/result artifacts
+ARTS/Data_*/
+
+# Dataset analysis results
+Dataset/Analysis/global_distribution.png
+Dataset/Analysis/ResultTable.txt
