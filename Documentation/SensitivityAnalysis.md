@@ -15,7 +15,7 @@ There is no CLI. Model, dictionary and scorer are resolved from `TrainedModel_<R
 |---|---|---|
 | `SENSITIVITY_ANALYSIS` | `True` | run the Phase 4d sweeps at all |
 | `RUN_PER_MODULE_SWEEPS` | `True` | also run the per-module sensitivity curves |
-| `ARTS_SENSITIVITY_SPLIT` | `val` | pool used for the Phase 4d metrics (`val` or `test`) |
+| `ARTS_SENSITIVITY_SPLIT` | `test` | pool used for the Phase 4d metrics (`test` or `val`); Phase 4a calibration always uses the validation set |
 | `ACTIVATION_VALUES` | `[0.05, 0.15, 0.25, 0.35, 0.50, 0.65, 0.75, 0.85, 0.95, 1.00]` | activation values in the 2-D grid |
 | `GLOBAL_INTENSITIES` | `[0.25, 0.50, 0.75, 1.00, 1.25]` | global intensity multipliers in the 2-D grid |
 | `PLOT_ALL_GRID_CASES` | `False` | confusion matrices/distributions for every grid cell instead of `intensity = 1.00` only |
@@ -48,7 +48,7 @@ The configured maxima `IDP_Q = 0.45`, `INP_P = 0.75`, `IBP_PB = 0.45`, `APR_FACT
 
 The axes are **partially coupled but not redundant**: `act_prob` both opens the module gates (`np.random.rand() < a`, `0.6a`, `0.5a`, ...) and scales the configured maxima, so the per-record strength of the gated modules grows roughly as `P_max × intensity × a²`. Equal products `intensity × a` therefore do **not** give the same perturbation: for example `(0.5, 1.0)` and `(1.0, 0.5)` share the same scaled maximum but have different activation gates. The 10 × 5 cells are not near-duplicates; the grid separates *how strong* the modules are (intensity) from *how often* they fire (activation).
 
-Low activation values (`< 0.75`) are outside the training distribution: they are useful as a stress test, while the shaded band `[AUG_PROB_MIN, AUG_PROB_MAX]` in the slice plots marks the regime actually seen during pre-training. The grid defaults to the validation pool to avoid test-set peeking. Set `ARTS_SENSITIVITY_SPLIT=test` to evaluate sensitivity directly on the test pool. For each grid cell the augmentation is applied to malicious flows only (benign flows are untouched) with a deterministic seed per cell, and the resulting flows are scored with the frozen encoder + fitted scorer.
+Low activation values (`< 0.75`) are outside the training distribution: they are useful as a stress test, while the shaded band `[AUG_PROB_MIN, AUG_PROB_MAX]` in the slice plots marks the regime actually seen during pre-training. The grid defaults to the test pool (the split reported in the paper). Set `ARTS_SENSITIVITY_SPLIT=val` to avoid test-set peeking during exploratory runs. Phase 4a calibration always uses the validation set to keep the threshold label-free and test-independent. For each grid cell the augmentation is applied to malicious flows only (benign flows are untouched) with a deterministic seed per cell, and the resulting flows are scored with the frozen encoder + fitted scorer.
 
 ### Per-module sweeps
 

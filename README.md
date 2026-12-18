@@ -62,7 +62,7 @@ Most thresholds can be overridden with `ARTS_*` environment variables; see [Setu
 ### Results and analyses
 
 - Final run: validation AUC `0.9995`, calibrated threshold `θ ≈ 0.2146` (`logit_scale ≈ 693.6`). On the never-seen test pool, F1 ranges from `0.9762` to `0.9790` across the seven scenarios; the clean F1 is `0.9767`. The label-trained Barradas baselines drop to F1 ≤ 0.45 under handshake morphing and ≤ 0.32 under the combined attack.
-- [Temperature robustness](Documentation/TemperatureAnalysis.md): 5 temperatures (`0.01, 0.02, 0.15, 3, 10`) and 9 trainings. `τ = 0.15` is a representative default, not an argmax; no significance test is used.
+- [Temperature robustness](Documentation/TemperatureAnalysis.md): 5 temperatures (`0.01, 0.02, 0.15, 3, 10`), one training each at seed 7. `τ = 0.15` is a representative default, not an argmax; no significance test is used.
 - [Sensitivity](Documentation/SensitivityAnalysis.md): a 10 × 5 activation/intensity grid plus one-at-a-time per-module sweeps, on validation by default.
 - [Decision analysis](Documentation/DecisionAnalysis.md): post-hoc sweeps of `θ` and GMM `reg_covar`, with encoder and scorer frozen.
 - [Ablation study](Documentation/AblationStudy.md): 10 one-at-a-time variants (no contrastive pre-training, no Transformer, no encoder MLP, no C2-aware/HPO/data-zone augmentation, two unimodal scorers, fixed threshold).
@@ -117,8 +117,8 @@ Outputs are written to `TrainedModel_<RUN_TAG>/`, `Data_<RUN_TAG>/`, `TrainingGr
 Individual analyses (each documented in its own folder or in `Documentation/`):
 
 ```bash
-cd ARTS/NewTemperatureAnalysis && python NewTemperatureOrchestrator.py
-cd ../NewDecisionAnalysis && python DecisionOrchestrator.py
+cd ARTS/TemperatureAnalysis && python TemperatureOrchestrator.py
+cd ../DecisionAnalysis && python DecisionOrchestrator.py
 cd ../AblationStudy && python ARTS_ablation_study.py
 cd ../Sensitivity && python run_phase4_plots_sensitivity.py
 ```
@@ -145,7 +145,7 @@ Core pipeline: [overview](Documentation/Intro.md) · [setup](Documentation/Setup
 
 Scripts and analyses: [scripts index](Documentation/ScriptsIndex.md) · [entry points](Documentation/EntryPoints.md) · [ablation](Documentation/AblationStudy.md) · [sensitivity](Documentation/SensitivityAnalysis.md) · [temperature](Documentation/TemperatureAnalysis.md) · [decision](Documentation/DecisionAnalysis.md) · [dataset scripts](Documentation/DatasetScripts.md) · [baselines](Documentation/Baselines.md).
 
-Analysis-specific notes: [temperature README](ARTS/NewTemperatureAnalysis/README.md) · [decision README](ARTS/NewDecisionAnalysis/README.md).
+Analysis-specific notes: [temperature README](ARTS/TemperatureAnalysis/README.md) · [decision README](ARTS/DecisionAnalysis/README.md).
 
 ---
 

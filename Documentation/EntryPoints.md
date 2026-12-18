@@ -27,8 +27,8 @@ Use the individual commands below when only one analysis is needed.
 ## Analysis drivers
 
 ```bash
-cd ARTS/NewTemperatureAnalysis && python NewTemperatureOrchestrator.py
-cd ../NewDecisionAnalysis && python DecisionOrchestrator.py
+cd ARTS/TemperatureAnalysis && python TemperatureOrchestrator.py
+cd ../DecisionAnalysis && python DecisionOrchestrator.py
 cd ../AblationStudy && python ARTS_ablation_study.py
 cd ../Sensitivity && python run_phase4_plots_sensitivity.py
 ```

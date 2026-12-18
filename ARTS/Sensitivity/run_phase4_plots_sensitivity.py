@@ -61,9 +61,10 @@ SCORER_PATH = os.path.join(MODEL_DIR, "ARTS_scorer.pkl")
 SENSITIVITY_ANALYSIS = True
 RUN_PER_MODULE_SWEEPS = True
 
-# Dataset split used for Phase 4d sensitivity sweeps ("val" avoids test-set
-# peeking; set to "test" to evaluate sensitivity directly on the test pool).
-SENSITIVITY_SPLIT = os.getenv("ARTS_SENSITIVITY_SPLIT", "val").strip().lower()
+# Dataset split used for Phase 4d sensitivity sweeps ("test" matches the
+# paper-reported results; set to "val" to avoid test-set peeking during
+# exploratory runs). Phase 4a calibration always uses the validation set.
+SENSITIVITY_SPLIT = os.getenv("ARTS_SENSITIVITY_SPLIT", "test").strip().lower()
 
 # --- Phase 4d 2-D grid configuration ------------------------------------------
 # Covers the full range from minimal activation (0.05) through the Phase 2
@@ -214,11 +215,11 @@ def plot_calibration_scores(val_scores, labels_np, threshold, output_dir):
     plt.figure(figsize=(8, 5))
     plt.hist(
         np.asarray(val_scores)[labels_np == 0], bins=50, alpha=0.6,
-        label="Validation benign", color="tab:blue"
+        label="Benign", color="tab:blue"
     )
     plt.hist(
         np.asarray(val_scores)[labels_np == 1], bins=50, alpha=0.6,
-        label="Validation malicious", color="tab:orange"
+        label="Malicious", color="tab:orange"
     )
     plt.axvline(
         threshold, color="red", linestyle="--", lw=2,

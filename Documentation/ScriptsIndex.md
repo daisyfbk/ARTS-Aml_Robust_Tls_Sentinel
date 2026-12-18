@@ -1,6 +1,6 @@
 # Scripts index
 
-This page lists the executable scripts in the repository and where they are documented. Paths are relative to the repository root. First-party documentation lives in `Documentation/`, with two analysis-specific READMEs inside their folders (`ARTS/NewTemperatureAnalysis/README.md`, `ARTS/NewDecisionAnalysis/README.md`). `BaselinesEffectivenessCheck/Lucid/README.md` is the upstream LUCID README.
+This page lists the executable scripts in the repository and where they are documented. Paths are relative to the repository root. First-party documentation lives in `Documentation/`, with two analysis-specific READMEs inside their folders (`ARTS/TemperatureAnalysis/README.md`, `ARTS/DecisionAnalysis/README.md`). `BaselinesEffectivenessCheck/Lucid/README.md` is the upstream LUCID README.
 
 ## Active pipeline
 
@@ -15,11 +15,12 @@ This page lists the executable scripts in the repository and where they are docu
 |---|---|---|
 | `ARTS/AblationStudy/ARTS_ablation_study.py` | One-at-a-time ablation of 10 variants | [Ablation study](AblationStudy.md) |
 | `ARTS/Sensitivity/run_phase4_plots_sensitivity.py` | Phase 4 calibration, robustness and sensitivity sweeps | [Sensitivity analysis](SensitivityAnalysis.md) |
-| `ARTS/NewTemperatureAnalysis/TemperatureARTS.py` | Vendored copy of `ARTS.py` with `--temperature`, one artifact set per `(tau, seed)` | [Temperature analysis](TemperatureAnalysis.md) |
-| `ARTS/NewTemperatureAnalysis/NewTemperatureOrchestrator.py` | Runs the 5-point grid + 4 replicates (9 trainings) as a robustness check | [Temperature analysis](TemperatureAnalysis.md) |
-| `ARTS/NewTemperatureAnalysis/NewTemperatureGraph.py` | Log-x robustness plot (PNG + PDF) and text summary | [Temperature analysis](TemperatureAnalysis.md) |
-| `ARTS/NewDecisionAnalysis/DecisionOrchestrator.py` | Post-hoc sweeps of the quantile threshold and GMM `reg_covar`, no retraining | [Decision analysis](DecisionAnalysis.md) |
-| `ARTS/NewDecisionAnalysis/DecisionGraph.py` | Plots the threshold and GMM sweeps from the saved CSV files | [Decision analysis](DecisionAnalysis.md) |
+| `ARTS/TemperatureAnalysis/TemperatureARTS.py` | Vendored copy of `ARTS.py` with `--temperature`, one artifact set per `(tau, seed)` | [Temperature analysis](TemperatureAnalysis.md) |
+| `ARTS/TemperatureAnalysis/TemperatureOrchestrator.py` | Runs the 5-point grid at seed 7 (5 trainings), writes the ratio summary and launches the plot | [Temperature analysis](TemperatureAnalysis.md) |
+| `ARTS/TemperatureAnalysis/TemperatureRatio.py` | Recomputes the ratio on saved encoders (seed 7), no retraining | [Temperature analysis](TemperatureAnalysis.md) |
+| `ARTS/TemperatureAnalysis/TemperatureGraph.py` | Log-x robustness plot (PNG + PDF) and text summary | [Temperature analysis](TemperatureAnalysis.md) |
+| `ARTS/DecisionAnalysis/DecisionOrchestrator.py` | Post-hoc sweeps of the quantile threshold and GMM `reg_covar`, no retraining | [Decision analysis](DecisionAnalysis.md) |
+| `ARTS/DecisionAnalysis/DecisionGraph.py` | Plots the threshold and GMM sweeps from the saved CSV files | [Decision analysis](DecisionAnalysis.md) |
 
 ## Dataset scripts
 

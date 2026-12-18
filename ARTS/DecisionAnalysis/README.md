@@ -53,7 +53,7 @@ driver.
 ```
 
 These are the **base-tag** artifacts produced by the main `../ARTS.py` run, not
-the temperature-suffixed folders under `../NewTemperatureAnalysis/`. The driver
+the temperature-suffixed folders under `../TemperatureAnalysis/`. The driver
 sets `ARTS_MIX_SEED=7` before importing `ARTS.py` and changes to the `ARTS/`
 directory so that the raw dataset paths (`../Dataset/Data/...`) resolve
 correctly. It asserts that `arts.RUN_TAG` equals

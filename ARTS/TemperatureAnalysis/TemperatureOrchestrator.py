@@ -2,46 +2,28 @@
 """
 TemperatureOrchestrator.py
 
-Simplified temperature robustness check for the fully label-free ARTS pipeline.
+Label-free temperature selection for ARTS (single seed 7 grid).
 
-What changed with respect to the old ../TemperatureAnalysis/TemperatureOrchestrator.py
-
-  * ONE minimal 5-point grid instead of screening (19) + refinement (23).
-    The points cover collapse (0.01), the usable low-temperature region
-    (0.02, 0.15), F1 degradation (3) and collapse (10).
-  * A small REPLICATE block (tau=0.02 and tau=0.15, seeds 13 and 29 in addition
-    to the grid seed 7) replaces the refinement phase. It measures the run-to-run
-    variability, which is what actually limits any claim about an "optimal"
-    tau: the trainer reseeds the augmentation workers with PID+urandom entropy,
-    so even identical seeds do not give bit-identical runs.
-  * NO argmax ranking and NO significance test. The old result files store
-    f1_std = 0 only because they contain a single run per tau; that zero is an
-    artifact, not evidence of determinism.
-  * Besides Clean F1/AUC, each result carries the mean obfuscation F1 and the
-    Full_Combined F1 from `phase4_val_test.per_strategy`, so the summary shows
-    the alignment/uniformity trade-off instead of the Clean scenario only.
-
-The zero-label trainer is vendored in this folder as `TemperatureARTS.py` so the
-whole analysis is self-contained (it is a copy of the label-free trainer with
-`TEMPERATURE` bound at definition time via `--temperature`). Keep it aligned
-with `../ARTS.py` when the training pipeline changes.
+This orchestrator trains one encoder per (tau, seed) using TemperatureARTS.py
+(Phase 1 normalization + Phase 2 contrastive pretraining only) and reads the
+label-free ratio written by TemperatureARTS.py. No labels/F1/AUC are used for
+selection.
 
 Usage:
     python TemperatureOrchestrator.py
 
-Edit the constants below, then run on the server. Nothing is executed at import.
+Edit the constants below, then run. Nothing is executed at import.
 """
 
+import csv
 import glob
+import math
 import os
 import pickle
 import re
 import shutil
 import subprocess
 import sys
-from collections import defaultdict
-
-import numpy as np
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -58,20 +40,8 @@ GRAPH_SCRIPT = os.path.join(HERE, "TemperatureGraph.py")
 # Minimal 5-point grid: collapse (0.01), usable region (0.02, 0.15), F1 degradation (3), collapse (10).
 TEMPERATURE_GRID = [0.01, 0.02, 0.15, 3.00, 10.00]
 
-# Both ends of the usable region are replicated. Seed 7 is already in the grid,
-# so the extra runs are (tau, 13) and (tau, 29) for each of the two temperatures
-# -> 5 grid + 4 replicates = 9 trainings in total.
-REPLICATE_TEMPS = [0.02, 0.15]
-REPLICATE_SEEDS = [13, 29]
-
-# Seed used for the plain grid points.
+# Single seed used for every grid point: no cross-seed mean/std is computed.
 DEFAULT_SEED = 7
-
-# Reference value kept for consistency with the rest of the experiments.
-# Not chosen by argmax: the replicated runs at 0.15 have large spread.
-DEFAULT_TEMP = 0.15
-OPERATING_LOW = 0.02
-OPERATING_HIGH = 0.15
 
 # Already-present result files are skipped (safe re-launch after interruption).
 FORCE_RERUN = False
@@ -151,17 +121,16 @@ def run_temperature(temp, seed):
 
 
 def build_tasks():
-    """Grid points at DEFAULT_SEED, plus the replicate block (deduplicated)."""
-    tasks = [(temp, DEFAULT_SEED) for temp in TEMPERATURE_GRID]
-    for temp in REPLICATE_TEMPS:
-        for seed in REPLICATE_SEEDS:
-            if (temp, seed) not in tasks:
-                tasks.append((temp, seed))
-    return tasks
+    """One training per grid point, all with DEFAULT_SEED."""
+    return [(temp, DEFAULT_SEED) for temp in TEMPERATURE_GRID]
 
 
 def load_results():
-    """Read all (tau, seed) results present in RESULTS_DIR."""
+    """Read the DEFAULT_SEED results present in RESULTS_DIR.
+
+    Older replicate files (_s13, _s29) may still be on disk: they are ignored so
+    that the summary reflects the single-seed grid only.
+    """
     rows = []
     if not os.path.isdir(RESULTS_DIR):
         return rows
@@ -170,135 +139,102 @@ def load_results():
         if not match:
             continue
         temp, seed = float(match.group(1)), int(match.group(2))
+        if seed != DEFAULT_SEED:
+            continue
         with open(os.path.join(RESULTS_DIR, name), "rb") as handle:
             res = pickle.load(handle)
-        if not isinstance(res, dict) or res.get("architecture", "fewshot") != "zerolabel":
+        if not isinstance(res, dict):
             continue
-        per_strat = res.get("phase4_val_test", {}).get("per_strategy", {})
-        obf_f1s = [m["f1"] for k, m in per_strat.items() if k != "Clean"]
+        ratio = res.get("label_free_ratio", res.get("ratio"))
         rows.append({
             "temp": temp,
             "seed": seed,
-            "f1": float(res.get("f1_mean", np.nan)),
-            "auc": float(res.get("auc_mean", np.nan)),
-            "obf_f1": float(np.mean(obf_f1s)) if obf_f1s else float("nan"),
-            "comb_f1": float(per_strat.get("Full_Combined", {}).get("f1", np.nan)),
+            "ratio": float(ratio) if ratio is not None else float("nan"),
         })
     return rows
 
 
 def summarize(rows):
-    """Group by temperature and compute mean +/- sample std across seeds."""
-    by_temp = defaultdict(list)
-    for row in rows:
-        by_temp[row["temp"]].append(row)
-
-    summary = []
-    for temp, items in sorted(by_temp.items()):
-        n = len(items)
-
-        def moments(key):
-            values = np.asarray([item[key] for item in items], dtype=float)
-            return (float(np.mean(values)),
-                    float(np.std(values, ddof=1)) if n > 1 else float("nan"))
-
-        f1_mean, f1_std = moments("f1")
-        auc_mean, auc_std = moments("auc")
-        obf_mean, obf_std = moments("obf_f1")
-        comb_mean, comb_std = moments("comb_f1")
-        summary.append({
-            "temp": temp,
-            "n_runs": n,
-            "seeds": sorted(item["seed"] for item in items),
-            "f1_mean": f1_mean,
-            "f1_std": f1_std,
-            "auc_mean": auc_mean,
-            "auc_std": auc_std,
-            "obf_mean": obf_mean,
-            "obf_std": obf_std,
-            "comb_mean": comb_mean,
-            "comb_std": comb_std,
-        })
-    return summary
+    """One row per temperature (single seed): no cross-seed aggregation."""
+    return sorted(rows, key=lambda row: row["temp"])
 
 
-def write_csv(summary, path):
+def write_csv(rows, path):
+    """Write the same schema as TemperatureRatio.py: temperature,seed,ratio."""
     with open(path, "w", newline="") as handle:
-        handle.write(
-            "temperature,n_runs,seeds,f1_mean,f1_std,auc_mean,auc_std,"
-            "obf_mean,obf_std,comb_mean,comb_std\n"
-        )
-        for row in summary:
-            seeds = ";".join(str(seed) for seed in row["seeds"])
-            handle.write(
-                f"{row['temp']:.4g},{row['n_runs']},{seeds},"
-                f"{row['f1_mean']:.6f},{row['f1_std']:.6f},"
-                f"{row['auc_mean']:.6f},{row['auc_std']:.6f},"
-                f"{row['obf_mean']:.6f},{row['obf_std']:.6f},"
-                f"{row['comb_mean']:.6f},{row['comb_std']:.6f}\n"
-            )
+        writer = csv.DictWriter(handle, fieldnames=["temperature", "seed", "ratio"])
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({
+                "temperature": row["temp"],
+                "seed": row["seed"],
+                "ratio": row["ratio"],
+            })
 
 
-def fmt(value):
-    return "   -   " if np.isnan(value) else f"{value:.4f}"
+def print_summary(rows):
+    valid = [row for row in rows if math.isfinite(row["ratio"])]
+    best = max(valid, key=lambda row: row["ratio"]) if valid else None
 
-
-def print_summary(summary):
-    print("\n" + "=" * 104)
-    print("TEMPERATURE ROBUSTNESS CHECK (not an optimum search)")
-    print("F1/AUC = Clean scenario on validation; obf = mean of the 6 obfuscation scenarios; comb = Full_Combined.")
-    print("Threshold: label-free benign_region_quantile. std is ' - ' for single-run temperatures (see n_runs).")
-    print("=" * 104)
-    print(
-        f"  {'tau':<8}{'n':<4}{'F1 mean':<11}{'F1 std':<9}{'AUC mean':<11}{'AUC std':<9}"
-        f"{'Obf F1':<11}{'Obf std':<9}{'Comb F1':<11}{'Comb std':<9}"
-    )
-    for row in summary:
+    print("\n" + "=" * 78)
+    print("LABEL-FREE TEMPERATURE SELECTION (ratio, higher is better)")
+    print("No labels used. Ratio is computed from contrastive embeddings on validation flows.")
+    print("=" * 78)
+    print(f"  {'tau':<10}{'seed':<8}{'ratio':<14}{'selected':<10}")
+    for row in rows:
+        mark = "<-- best" if best and row["temp"] == best["temp"] else ""
         print(
-            f"  {row['temp']:<8}{row['n_runs']:<4}"
-            f"{row['f1_mean']:<11.4f}{fmt(row['f1_std']):<9}"
-            f"{row['auc_mean']:<11.4f}{fmt(row['auc_std']):<9}"
-            f"{row['obf_mean']:<11.4f}{fmt(row['obf_std']):<9}"
-            f"{row['comb_mean']:<11.4f}{fmt(row['comb_std']):<9}"
+            f"  {row['temp']:<10}{row['seed']:<8}"
+            f"{row['ratio']:<14.6f}{mark:<10}"
         )
-    print("-" * 104)
-    print(f"  Usable operating region: [{OPERATING_LOW}, {OPERATING_HIGH}]  |  "
-          f"reported default tau={DEFAULT_TEMP} (representative, not argmax)")
-    print("  The never-seen test pool is untouched. No Friedman/Wilcoxon test: "
-          "there are no paired repetitions to compare.")
+
+    if best is not None:
+        print(
+            f"\nSelected tau (label-free): {best['temp']} "
+            f"(ratio={best['ratio']:.6f}, seed {best['seed']})"
+        )
+    return best
 
 
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
 def main():
-    os.makedirs(RESULTS_DIR, exist_ok=True)
-
     tasks = build_tasks()
+    print("=" * 78)
+    print("TEMPERATURE ORCHESTRATOR - label-free ratio selection")
+    print(f"Grid: {TEMPERATURE_GRID} (single seed {DEFAULT_SEED})")
+    print(f"Tasks: {len(tasks)} (training skipped={SKIP_TRAINING}, force_rerun={FORCE_RERUN})")
+    print("=" * 78)
+
     if not SKIP_TRAINING:
-        print(f"[ORCHESTRATOR] {len(tasks)} runs planned "
-              f"({len(TEMPERATURE_GRID)} grid + "
-              f"{len(tasks) - len(TEMPERATURE_GRID)} extra replicates)")
-        for index, (temp, seed) in enumerate(tasks, start=1):
-            print(f"\n[{index}/{len(tasks)}] tau={temp}, seed={seed}")
-            run_temperature(temp, seed)
-    else:
-        print("[ORCHESTRATOR] SKIP_TRAINING=True: using existing results only")
+        for temp, seed in tasks:
+            ok = run_temperature(temp, seed)
+            if not ok:
+                print(f"[ORCHESTRATOR][WARN] tau={temp}, seed={seed} failed; continuing")
 
     rows = load_results()
+    valid_rows = [row for row in rows if math.isfinite(row["ratio"])]
+    if len(valid_rows) != len(rows):
+        print(
+            f"[ORCHESTRATOR][WARN] Ignored {len(rows) - len(valid_rows)} result(s) "
+            "without a valid label_free_ratio; re-run with FORCE_RERUN = True to refresh them."
+        )
+    rows = valid_rows
     if not rows:
-        print("[ORCHESTRATOR][ERROR] No usable zero-label results found. Nothing to summarize.")
+        print("[ORCHESTRATOR][ERROR] No valid label_free_ratio found. Nothing to summarize.")
         return
 
     summary = summarize(rows)
+    print_summary(summary)
+
     csv_path = os.path.join(HERE, "temperature_robustness_summary.csv")
     write_csv(summary, csv_path)
-    print_summary(summary)
-    print(f"\n[ORCHESTRATOR] CSV saved to {csv_path}")
+    print(f"[ORCHESTRATOR] Summary CSV: {csv_path}")
 
-    if GENERATE_PLOT and os.path.isfile(GRAPH_SCRIPT):
-        print("[ORCHESTRATOR] Generating the summary plot ...")
-        subprocess.run([sys.executable, GRAPH_SCRIPT], check=True)
+    if GENERATE_PLOT:
+        if os.path.isfile(GRAPH_SCRIPT):
+            print(f"[ORCHESTRATOR] Generating plot via {GRAPH_SCRIPT}")
+            subprocess.run([sys.executable, GRAPH_SCRIPT], cwd=HERE, check=False)
+        else:
+            print(f"[ORCHESTRATOR][WARN] Graph script not found: {GRAPH_SCRIPT}")
 
 
 if __name__ == "__main__":

@@ -52,3 +52,9 @@ ARTS/Data_*/
 # Dataset analysis results
 Dataset/Analysis/global_distribution.png
 Dataset/Analysis/ResultTable.txt
+
+# CSV files
+*.csv
+
+# Old scripts
+ARTS/TemperatureAnalysis/OldScripts/

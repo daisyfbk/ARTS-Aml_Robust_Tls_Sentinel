@@ -2788,7 +2788,70 @@ def complete_test(
 
 # %%
 # ==============================================================================
-# MAIN EXECUTION PIPELINE (4 PHASES)
+# LABEL-FREE TEMPERATURE SELECTION (ratio)
+# ==============================================================================
+def compute_label_free_ratio(model, val_flows, normalization_stats, training_pool,
+                             batch_size=256, eval_seed=12345):
+    """
+    Label-free temperature selection ratio on unlabeled validation flows.
+    No labels are used.
+
+    ratio = s(x,x') / (mean_y s(x,y) + mean_y s(x',y)),  s = (1+cos)/2
+    x' is the augmented view of x; y are all other views in the batch
+    (original and augmented). Higher is better.
+    """
+    if len(val_flows) < batch_size:
+        raise ValueError(f"Need at least {batch_size} validation flows, got {len(val_flows)}")
+
+    # Fixed order (labels discarded by caller); same views for every tau.
+    order = np.random.default_rng(eval_seed).permutation(len(val_flows))
+    flows = [val_flows[int(i)] for i in order]
+
+    # Deterministic in-process augmentation (multiprocessing workers reseed from
+    # PID+urandom, so we build augmented views in this process).
+    random.seed(eval_seed)
+    np.random.seed(eval_seed)
+    handshake_pool = build_benign_handshake_pool(training_pool, handshake_limit=8)
+    benign_pool = build_benign_pool(training_pool, num_samples=100)
+    orig = precompute_normalized_flows(flows, normalization_stats, label="lfsel-original")
+
+    init_worker(normalization_stats, handshake_pool, benign_pool)  # sets worker_* globals
+    random.seed(eval_seed)
+    np.random.seed(eval_seed)  # reseed after init_worker (it reseeds with PID/urandom)
+    aug = np.array([augmented_normalized_worker(flow) for flow in flows])
+    aug = torch.from_numpy(aug).float()
+
+    # Encoder embeddings only (no projection head), L2-normalized.
+    model.eval()
+    out_a, out_b = [], []
+    with torch.no_grad():
+        for start in range(0, len(orig), 4096):
+            ha = model.forward_encoder(orig[start:start + 4096].to(DEVICE))
+            hb = model.forward_encoder(aug[start:start + 4096].to(DEVICE))
+            out_a.append(F.normalize(ha.float(), dim=1).cpu())
+            out_b.append(F.normalize(hb.float(), dim=1).cpu())
+    h = torch.cat(out_a).double()
+    h_aug = torch.cat(out_b).double()
+
+    # Batch-wise ratio, averaged over full batches.
+    values = []
+    for start in range(0, len(h) - batch_size + 1, batch_size):
+        a = h[start:start + batch_size]
+        b = h_aug[start:start + batch_size]
+        eye = torch.eye(batch_size, dtype=torch.bool)
+        s_pos = (1 + (a * b).sum(1)) / 2
+        neg = lambda u, v: ((1 + u @ v.T) / 2).masked_fill(eye, 0).sum(1)
+        s_a = (neg(a, a) + neg(a, b)) / (2 * (batch_size - 1))
+        s_b = (neg(b, a) + neg(b, b)) / (2 * (batch_size - 1))
+        values.append((s_pos / (s_a + s_b)).mean().item())
+
+    if not values:
+        raise ValueError(f"Need at least {batch_size} validation flows")
+    return float(np.mean(values))
+
+
+# ==============================================================================
+# MAIN EXECUTION PIPELINE (2 PHASES + LABEL-FREE SELECTION)
 # ==============================================================================
 
 
@@ -2885,14 +2948,13 @@ if __name__ == "__main__":
         pretrained_model = ARTSModel().to(DEVICE)
         pretrained_model.load_state_dict(torch.load(pretrained_save_path, map_location=DEVICE))
     else:
-        # Ground-truth IDs used strictly for per-epoch diagnostic logging
-        malicious_id_set = {id(flow) for flow in train_malicious_mixed}
+            # Phase 2 pre-training (label-free NT-Xent only; no labels used)
         pretrained_model = run_contrastive_pretraining_with_recycling(
             training_pool,
             normalization_stats,
             epochs=PRETRAIN_MAX_EPOCHS,
             batch_size=PRETRAIN_BATCH_SIZE,
-            malicious_id_set=malicious_id_set,
+            malicious_id_set=None,
             temperature=TEMPERATURE,
         )
         torch.save(pretrained_model.state_dict(), pretrained_save_path)
@@ -2909,294 +2971,43 @@ if __name__ == "__main__":
     print(f"  Selected scoring method: {SCORING_METHOD}")
     print(f"{'='*60}")
 
-    # Assemble validation and test pools (labels used strictly for reporting/export)
-    val_flows = val_benign_from_pool + val_malicious_pool
-    val_labels = [0] * len(val_benign_from_pool) + [1] * len(val_malicious_pool)
-    test_flows = test_benign_from_pool + test_malicious_pool
-    test_labels = [0] * len(test_benign_from_pool) + [1] * len(test_malicious_pool)
-    test_sources = test_benign_sources + test_malicious_source_names
-
-    embedding_scorer = BenignRegionScorer(SCORING_METHOD, model=pretrained_model, device=DEVICE)
-
-    print("Phase 3a: Embedding training_pool (fitting pool only)...")
-    training_embeddings = embedding_scorer.embed_flows(training_pool, normalization_stats, label="phase3-training")
-    print(f"  Training embeddings: {training_embeddings.shape}")
-
-    print("Phase 3b: Embedding validation set...")
-    val_embeddings = embedding_scorer.embed_flows(val_flows, normalization_stats, label="phase3-validation")
-    print(f"  Validation embeddings: {val_embeddings.shape}")
-
-    print("Phase 3c: Fitting the selected scorer on training_pool embeddings...")
-    scorer = fit_scorer_on_training_pool(pretrained_model, training_embeddings, SCORING_METHOD)
-
-    # Compute validation scores (used for label-free calibration and AUC reporting)
-    val_scores = scorer.score_embeddings(val_embeddings).astype(np.float32)
-
-    d_val = scorer._log_odds(_normalize_embedding_rows(val_embeddings))
-    p_old = scorer.gmm.predict_proba(_normalize_embedding_rows(val_embeddings))[:, scorer.malicious_component]
-    non_sat = np.abs(d_val) < 30
-    if np.any(non_sat):
-        assert np.allclose(expit(d_val[non_sat]), p_old[non_sat], atol=1e-6)
-    print(
-        f"  [Sanity] logit_scale={scorer.logit_scale:.4f} | "
-        f"frac(|Delta|>16.6, float32 sat)={np.mean(np.abs(d_val) > 16.6):.3f} | "
-        f"unique val_scores={len(np.unique(val_scores))}/{len(val_scores)}"
-    )
-
-    try:
-        val_auc = float(roc_auc_score(val_labels, val_scores)) if len(np.unique(val_labels)) > 1 else 0.0
-        if np.isnan(val_auc):
-            val_auc = 0.0
-    except ValueError:
-        val_auc = 0.0
-    print(f"  Validation AUC ({SCORING_METHOD}): {val_auc:.4f}")
-
-    with open(scorer_save_path, 'wb') as f:
-        pickle.dump(scorer.state_dict(), f)
-    print(f"Fitted scorer state saved to: {scorer_save_path}")
-
-    del embedding_scorer
-    if USE_CUDA:
-        torch.cuda.empty_cache()
-
     # ===================================================================
-    # Phase 4a: Label-Free Threshold Calibration on Validation Set
+    # Phase 3: Label-free temperature selection (ratio only, no labels)
     # ===================================================================
     print(f"{'='*60}")
-    print("Phase 4a: Calibration on the DEDICATED VALIDATION SET")
-    print(f"  Label-free {CALIBRATION_MODE} calibration is applied.")
+    print("Phase 3: Label-free temperature selection (ratio)")
+    print("  No labels, no GMM calibration, no F1/AUC evaluation.")
     print(f"{'='*60}")
 
-    benign_region_scores = val_scores[val_scores < 0.5]  # Delta < 0: assigned to benign GMM component
-    if benign_region_scores.size >= 100:
-        calibrated_threshold = float(np.quantile(benign_region_scores, 1.0 - TARGET_FPR))
-    else:
-        calibrated_threshold = 0.5  # Fallback to native GMM decision boundary (Delta = 0)
-
-    flagged_val_share = float(np.mean(val_scores >= calibrated_threshold)) if val_scores.size else 0.0
-    print(
-        "  Selected calibration details: "
-        f"mode={CALIBRATION_MODE}, "
-        f"target_fpr={TARGET_FPR:.4f}, "
-        f"benign_region_flows={benign_region_scores.size}/{val_scores.size}, "
-        f"flagged_val_share={flagged_val_share * 100:.2f}%, "
-        f"threshold={calibrated_threshold:.6f}"
-    )
-
-    if ENABLE_PLOTS:
-        plot_confusion_matrix(np.asarray(val_labels), val_scores, calibrated_threshold, "Calibration_Validation")
-
-    # ===================================================================
-    # Phase 4 Donor Pools (Legitimate Reference for Evasion Simulation)
-    # ===================================================================
-    if DONOR_REFINEMENT_FROM_CLUSTER:
-        training_scores = scorer.score_embeddings(training_embeddings)
-        refinement_threshold = calibrated_threshold
-        benign_donor_flows = [
-            flow for flow, score in zip(training_pool, training_scores)
-            if score < refinement_threshold
-        ]
-        donor_source = "cluster-discovered benign region"
-        if len(benign_donor_flows) < 32:
-            print(f"  WARNING: refined benign region too small ({len(benign_donor_flows)} flows); "
-                  "falling back to train_benign_pool")
-            benign_donor_flows = list(train_benign_pool)
-            donor_source = "train_benign_pool (fallback)"
-    else:
-        # Phase 4 simulates an attacker mimicking legitimate traffic, so donor pools are drawn from the clean benign training reference (`train_benign_pool`).
-        benign_donor_flows = list(train_benign_pool)
-        donor_source = "train_benign_pool (full benign training pool)"
-
-    print(f"Building Phase 4 donor pools from {donor_source}...")
-    phase4_benign_pool = build_benign_pool(benign_donor_flows, num_samples=100)
-    phase4_handshake_pool = build_benign_handshake_pool(benign_donor_flows, handshake_limit=8)
-    print(f"  Created {len(phase4_benign_pool)} benign donor flows for IBP")
-    print(f"  Created {len(phase4_handshake_pool)} legitimate handshake profiles for handshake padding")
-
-    if os.getenv('ARTS_EXPORT_DATA_SPLITS', '0') == '1':
-        # ===================================================================
-        # Dataset Split Export (Data_<RUN_TAG>/Train.pkl, Val.pkl, Test.pkl)
-        # ===================================================================
-        print(f"{'='*60}")
-        print(f"Exporting dataset splits to disk ({data_dir})")
-        print(f"{'='*60}")
-
-        test_malicious_ms = list(test_malicious_pool)
-        val_malicious_ms = list(val_malicious_pool)
-
-        try:
-            train_path = os.path.join(data_dir, 'Train.pkl')
-            val_path = os.path.join(data_dir, 'Val.pkl')
-            test_path = os.path.join(data_dir, 'Test.pkl')
-
-            # 1. Training split (label-free pool + provenance metadata for audit/reproducibility)
-            train_data = {
-                'run_tag': RUN_TAG,
-                'temperature': float(TEMPERATURE),
-                'malicious_mix_fraction': MALICIOUS_MIX_FRACTION,
-                'mix_seed': MIX_SEED,
-                'training_pool': training_pool,
-                'train_benign_pool': train_benign_pool,
-                'train_malicious_full': train_malicious_full,
-                'train_malicious_mixed': train_malicious_mixed,
-                'train_malicious_unused': train_malicious_unused,
-                'train_malicious_full_by_source': {'MetaSploit': train_malicious_full},
-                'mixed_per_source': {'MetaSploit': train_malicious_mixed},
-                'unused_per_source': {'MetaSploit': train_malicious_unused},
-                'normalization_stats': normalization_stats,
-            }
-
-            # 2. Validation split (used for threshold calibration and validation reporting)
-            val_data = {
-                'val_benign_from_pool': val_benign_from_pool,
-                'val_malicious_pool': val_malicious_pool,
-                'val_malicious_ms': val_malicious_ms,
-            }
-
-            # 3. Held-out test split (never-seen flows for final robustness evaluation)
-            test_data = {
-                'test_benign_from_pool': test_benign_from_pool,
-                'test_malicious_pool': test_malicious_pool,
-                'test_malicious_ms': test_malicious_ms,
-            }
-
-            with open(train_path, 'wb') as f:
-                pickle.dump(train_data, f)
-            with open(val_path, 'wb') as f:
-                pickle.dump(val_data, f)
-            with open(test_path, 'wb') as f:
-                pickle.dump(test_data, f)
-
-            print(f"  [+] Train split saved: {train_path}")
-            print(f"  [+] Validation split saved: {val_path}")
-            print(f"  [+] Test split saved: {test_path}")
-
-        except Exception as e:
-            print(f"  [-] Failed to save dataset splits: {e}")
-
-    # ===================================================================
-    # Phase 4b: Robustness Evaluation on Validation Pool (temperature selection)
-    # ===================================================================
-    print(f"{'='*60}")
-    print("Phase 4b: Robustness evaluation on the VALIDATION pool (temperature selection)")
-    print(f"  Validation pool: {len(val_flows)} flows "
-          f"(benign={len(val_benign_from_pool)}, malicious={len(val_malicious_pool)})")
-    print(f"  Selection metric: Clean F1 (label-free benign_region_quantile threshold)")
-    print(f"  Applied threshold ({CALIBRATION_MODE}): {calibrated_threshold:.6f}")
-    print(f"{'='*60}")
-
-    val_test_summary = complete_test(
+    # Validation flows used as unlabeled data only (labels are NOT used).
+    val_flows = list(val_benign_from_pool) + list(val_malicious_pool)
+    label_free_ratio = compute_label_free_ratio(
         pretrained_model,
         val_flows,
-        val_labels,
         normalization_stats,
-        benign_pool=phase4_benign_pool,
-        handshake_pool=phase4_handshake_pool,
-        threshold=calibrated_threshold,
-        graph_dir=GRAPHS_DIR if ENABLE_PLOTS else None,
-        score_fn=scorer.score_batch,
-        sources=None,
+        training_pool,
+        batch_size=PRETRAIN_BATCH_SIZE,
+        eval_seed=12345,
     )
-
-    print(f"{'='*60}")
-    print("Phase 4 per-strategy results on validation (saved into ARTS_results.pkl):")
-    print(f"{'='*60}")
-    for _name, _metrics in val_test_summary.items():
-        print(f"  {_name:20s}  F1={_metrics['f1']:.4f}  Recall={_metrics['recall']:.4f}  AUC={_metrics['auc']:.4f}")
-
-    # ===================================================================
-    # Save Trained Detector & Run Summary Results
-    # ===================================================================
-    print(f"{'='*60}")
-    print("Saving model and results")
-    print(f"{'='*60}\n")
-
-    torch.save(pretrained_model.state_dict(), model_save_path)
-    print(f"Detector encoder saved to: {model_save_path}")
-
-    results = {
-        'run_tag': RUN_TAG,
-        'config': {
-            'temperature': float(TEMPERATURE),
-            'active_malicious_sources': ['MetaSploit'],
-            'malicious_mix_fraction': MALICIOUS_MIX_FRACTION,
-            'mix_seed': MIX_SEED,
-            'epoch_total_flows': EPOCH_TOTAL_FLOWS,
-            'pretrain_batch_size': PRETRAIN_BATCH_SIZE,
-            'pretrain_max_epochs': PRETRAIN_MAX_EPOCHS,
-            'scoring_method': SCORING_METHOD,
-            'calibration_mode': CALIBRATION_MODE,
-            'target_fpr': TARGET_FPR,
-            'donor_refinement_from_cluster': DONOR_REFINEMENT_FROM_CLUSTER,
-        },
-        'split_composition': {
-            'training_pool_flows': len(training_pool),
-            'train_benign_flows': len(train_benign_pool),
-            'train_malicious_full_flows': len(train_malicious_full),
-            'train_malicious_mixed_flows': len(train_malicious_mixed),
-            'train_malicious_unused_flows': len(train_malicious_unused),
-            'realized_malicious_share': n_malicious_mixed_total / max(len(training_pool), 1),
-            'available_malicious_by_source': {'MetaSploit': len(train_malicious_full)},
-            'mixed_per_source': {'MetaSploit': len(train_malicious_mixed)},
-            'unused_per_source': {'MetaSploit': len(train_malicious_unused)},
-            'val_benign_flows': len(val_benign_from_pool),
-            'val_malicious_flows': len(val_malicious_pool),
-            'test_benign_flows': len(test_benign_from_pool),
-            'test_malicious_flows': len(test_malicious_pool),
-        },
-        'phase3_scoring': {
-            'selected_method': SCORING_METHOD,
-            'validation_auc_selected': float(val_auc),
-        },
-        'phase4_calibration': {
-            'mode': CALIBRATION_MODE,
-            'target_fpr': TARGET_FPR,
-            'selected_threshold': float(calibrated_threshold),
-        },
-        'phase4_val_test': {
-            'threshold': float(calibrated_threshold),
-            'per_strategy': val_test_summary,
-        },
-    }
-    with open(results_save_path, 'wb') as f:
-        pickle.dump(results, f)
-    print(f"Results saved to: {results_save_path}")
+    print(f"  Label-free ratio (tau={TEMPERATURE}, mix_seed={MIX_SEED}): {label_free_ratio:.6f}")
 
     # Compatibility record consumed by TemperatureOrchestrator.py.
-    clean_metrics = val_test_summary['Clean']
-    clean_f1 = float(clean_metrics['f1'])
-    clean_auc = float(clean_metrics['auc'])
     compat_results = {
         'architecture': 'zerolabel',
         'temperature': float(TEMPERATURE),
+        'mix_seed': MIX_SEED,
         'run_tag': RUN_TAG,
-        'selection_metric': 'clean_f1_validation',
-        'f1_scores': [clean_f1],
-        'f1_mean': clean_f1,
-        'f1_std': 0.0,
-        'f1_min': clean_f1,
-        'f1_max': clean_f1,
-        'recall_scores': [float(clean_metrics['recall'])],
-        'auc_scores': [clean_auc],
-        'auc_mean': clean_auc,
-        'auc_std': 0.0,
-        'n_repetitions': 1,
-        'phase3_scoring': {
-            'selected_method': SCORING_METHOD,
-            'validation_auc_selected': float(val_auc),
-        },
-        'phase4_val_test': {
-            'val_benign_flows': len(val_benign_from_pool),
-            'val_malicious_flows': len(val_malicious_pool),
-            'threshold': float(calibrated_threshold),
-            'per_strategy': val_test_summary,
-        },
+        'selection_metric': 'label_free_ratio',
+        'label_free_ratio': float(label_free_ratio),
+        'label_free_eval_seed': 12345,
+        'label_free_batch_size': PRETRAIN_BATCH_SIZE,
+        'n_val_flows': len(val_flows),
     }
     compat_path = f"results_eval_temp_{TEMPERATURE}.pkl"
     with open(compat_path, 'wb') as f:
         pickle.dump(compat_results, f)
-    print(f"Temperature-tuning results saved to: {compat_path} "
-          f"(Clean validation F1={clean_f1:.4f}, AUC={clean_auc:.4f})")
+    print(f"Temperature-selection results saved to: {compat_path} "
+          f"(label-free ratio={label_free_ratio:.6f})")
 
     print(f"{'='*60}")
     print("ARTS Label-Free Training Pipeline Completed")

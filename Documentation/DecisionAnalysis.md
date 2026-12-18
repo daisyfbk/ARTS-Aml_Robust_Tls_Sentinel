@@ -13,7 +13,7 @@ The driver reuses the encoder, normalization statistics and scorer saved by the 
 ARTS/TrainedModel_zerolabel_mix0.5_ms7_scgmm2_mean/
 ```
 
-These are the base-tag artifacts, not the temperature-suffixed folders under `ARTS/NewTemperatureAnalysis/`. It sets `ARTS_MIX_SEED=7` before importing `ARTS.py` and changes to `ARTS/` so the raw dataset paths (`../Dataset/Data/...`) resolve correctly. The sanity check compares `arts.RUN_TAG` with `zerolabel_mix0.5_ms7_scgmm2_mean`. The saved reference values are `logit_scale ≈ 693.6` and `theta ≈ 0.2146` at `TARGET_FPR = 0.01`.
+These are the base-tag artifacts, not the temperature-suffixed folders under `ARTS/TemperatureAnalysis/`. It sets `ARTS_MIX_SEED=7` before importing `ARTS.py` and changes to `ARTS/` so the raw dataset paths (`../Dataset/Data/...`) resolve correctly. The sanity check compares `arts.RUN_TAG` with `zerolabel_mix0.5_ms7_scgmm2_mean`. The saved reference values are `logit_scale ≈ 693.6` and `theta ≈ 0.2146` at `TARGET_FPR = 0.01`.
 
 ```bash
 cd ARTS/NewDecisionAnalysis
