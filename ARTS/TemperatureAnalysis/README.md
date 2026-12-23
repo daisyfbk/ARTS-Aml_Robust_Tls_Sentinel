@@ -1,9 +1,6 @@
 # Temperature analysis (label-free ARTS)
 
-This folder contains the label-free temperature check for ARTS. It supersedes the
-old optimum search (kept in `OldScripts/`): no argmax ranking, refinement phase or
-significance test. Selection uses only the contrastive ratio; no labels, F1 or AUC
-are used.
+The orchestrator selects the temperature with the highest mean contrastive ratio on unlabelled validation flows. It trains one encoder per candidate (0.01, 0.02, 0.15, 3 and 10). In the paper, **τ = 0.15** achieved the highest ratio (0.7205), followed by τ = 0.02 (0.7107). Selection uses neither F1 nor ROC-AUC.
 
 ## Metric
 
@@ -11,10 +8,7 @@ are used.
 ratio = s(x,x') / (mean_y s(x,y) + mean_y s(x',y)),   s = (1+cos)/2
 ```
 
-`x'` is the augmented view of `x` and `y` are the other flows of the same 256-flow
-batch (the diagonal is masked). The flows come from the validation pools with
-their labels discarded, shuffled with seed `12345`; embeddings are L2-normalized
-encoder outputs. Higher is better.
+`x` and `x'` are L2-normalized encoder embeddings of a flow and its augmented view. Each mean includes both views of the other 255 flows in the batch (510 negatives). The evaluator shuffles the validation flows with seed 12345 and averages the per-flow ratios over complete batches. With 12,000 validation flows, 46 batches of 256 contribute 11,776 ratios. The remaining 224 flows are excluded only from this calculation.
 
 ## Files
 
@@ -79,10 +73,3 @@ This writes `temperature_ratio.csv` with the same schema, using only the saved
 the same deterministic evaluation views, their ratios should agree for all five
 temperatures. Differences appear only if the encoders were retrained in between
 (the augmentation workers are not bit-reproducible).
-
-## Existing artifacts
-
-The `.pkl` files currently in `Results/` and `temperature_robustness_summary.csv`
-come from the old F1/AUC pipeline and do not contain `label_free_ratio`: regenerate
-them with `FORCE_RERUN = True` before using the summary. `temperature_labelfree.csv`
-is from an older ratio implementation; use `temperature_ratio.csv` as the reference.

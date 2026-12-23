@@ -1,15 +1,14 @@
 # ARTS — AML Robust TLS Sentinel
 
-ARTS is a **fully label-free** detector of malicious command-and-control (C2) traffic over TLS 1.3. It uses only observable flow metadata — packet length, inter-arrival time (IAT) and direction of the first 20 TLS records — and requires no packet decryption.
+ARTS is an **unsupervised** detector of malicious command-and-control (C2) traffic over TLS 1.3. It uses only observable flow metadata — record length, inter-arrival time (IAT) and direction of the first 20 TLS records — and requires no packet decryption.
 
-No ground-truth label enters normalization, contrastive pre-training, scoring or threshold calibration. Labels exist only on reserved validation/test pools, where they are used to report metrics.
+ARTS draws training donors from the mixed, unlabelled training pool. Normalization, contrastive pre-training, temperature selection, GMM fitting and threshold calibration use no ground-truth labels. We use labels to construct disjoint pools, select benign training donors for test-time obfuscation and measure detection performance.
 
 The repository also contains:
 
-- an effectiveness check of three classical detectors (C-BEHAV, C-CERT, LUCID) on the same splits and obfuscation scenarios;
-- sensitivity, temperature-robustness, post-hoc decision and ablation analyses;
-- PCAP-to-PKL dataset converters, with licensing and citation notes;
-- the LaTeX sources of the related paper.
+- an evaluation of the C-BEHAV and C-CERT baselines on the same splits and obfuscation scenarios;
+- sensitivity, temperature selection, post-hoc decision and ablation analyses;
+- PCAP-to-PKL dataset converters, with licensing and citation notes.
 
 ---
 
@@ -61,11 +60,11 @@ Most thresholds can be overridden with `ARTS_*` environment variables; see [Setu
 
 ### Results and analyses
 
-- Final run: validation AUC `0.9995`, calibrated threshold `θ ≈ 0.2146` (`logit_scale ≈ 693.6`). On the never-seen test pool, F1 ranges from `0.9762` to `0.9790` across the seven scenarios; the clean F1 is `0.9767`. The label-trained Barradas baselines drop to F1 ≤ 0.45 under handshake morphing and ≤ 0.32 under the combined attack.
-- [Temperature robustness](Documentation/TemperatureAnalysis.md): 5 temperatures (`0.01, 0.02, 0.15, 3, 10`), one training each at seed 7. `τ = 0.15` is a representative default, not an argmax; no significance test is used.
-- [Sensitivity](Documentation/SensitivityAnalysis.md): a 10 × 5 activation/intensity grid plus one-at-a-time per-module sweeps, on validation by default.
+- Across three runs, clean test F1 was **0.9734 ± 0.0025** (mean ± standard deviation). Mean F1 ranged from **0.9726** (combined obfuscation) to **0.9757** (IBP) across the seven scenarios. The reference run used a calibrated threshold of 0.214624. Each run fits its own scorer and calibrates its own threshold.
+- [Temperature selection](Documentation/TemperatureAnalysis.md) selects the highest contrastive ratio on unlabelled validation flows. Of the five candidates, τ = 0.15 scored highest (0.7205).
+- [Sensitivity](Documentation/SensitivityAnalysis.md): a 10 × 5 activation/intensity grid plus one-at-a-time per-module sweeps, on the held-out test pool by default.
 - [Decision analysis](Documentation/DecisionAnalysis.md): post-hoc sweeps of `θ` and GMM `reg_covar`, with encoder and scorer frozen.
-- [Ablation study](Documentation/AblationStudy.md): 10 one-at-a-time variants (no contrastive pre-training, no Transformer, no encoder MLP, no C2-aware/HPO/data-zone augmentation, two unimodal scorers, fixed threshold).
+- [Ablation study](Documentation/AblationStudy.md) evaluates the full detector and nine variants. The paper reports the full detector and seven variants.
 
 ---
 
@@ -77,7 +76,7 @@ Most thresholds can be overridden with `ARTS_*` environment variables; see [Setu
 │   ├── ARTS.py                        # Main entry point
 │   ├── AblationStudy/                 # 10-variant ablation driver
 │   ├── DecisionAnalysis/              # Threshold and GMM refit sweeps
-│   ├── TemperatureAnalysis/           # Temperature robustness check
+│   ├── TemperatureAnalysis/           # Temperature selection
 │   ├── Sensitivity/                   # Phase 4 sensitivity sweeps
 │   ├── Data_<RUN_TAG>/                # Exported Train/Val/Test splits
 │   └── TrainingGraphs_<RUN_TAG>/      # Confusion matrices and distributions
@@ -98,10 +97,11 @@ Most thresholds can be overridden with `ARTS_*` environment variables; see [Setu
 
 - Python 3.8+, `pip install -r requirements.txt`;
 - `tshark` on `PATH` only if you need to regenerate the `.pkl` files from raw PCAPs;
-- TensorFlow for the LUCID baseline;
 - an NVIDIA GPU with CUDA is recommended for training.
 
 The processed `.pkl` datasets are committed except for the RealDataset portion, which cannot be redistributed. See [Dataset scripts](Documentation/DatasetScripts.md) for raw-data placement, converters and the required dataset citations.
+
+For the paper’s experiments, regenerate RealDataset before training. The loader continues if a benign dataset is missing. Verify that the training pool contains 596,083 benign and 195,450 malicious flows and that validation and test each contain 12,000 flows.
 
 ### Train ARTS
 
@@ -112,27 +112,35 @@ cd ARTS
 python ARTS.py
 ```
 
-Outputs are written to `TrainedModel_<RUN_TAG>/`, `Data_<RUN_TAG>/`, `TrainingGraphs_<RUN_TAG>/` and `ARTS.log` inside `ARTS/`. The full pipeline can also be launched together with every analysis via `bash runner.sh` from `ARTS/`.
+Outputs are written to `TrainedModel_<RUN_TAG>/`, `Data_<RUN_TAG>/`, `TrainingGraphs_<RUN_TAG>/` and `ARTS.log` inside `ARTS/`. This command runs one reference experiment.
 
-Individual analyses (each documented in its own folder or in `Documentation/`):
+### Reproduce the three-run results
+
+After the reference run, run the following command from the repository root with the default data split and mixing seed (7).
 
 ```bash
-cd ARTS/TemperatureAnalysis && python TemperatureOrchestrator.py
-cd ../DecisionAnalysis && python DecisionOrchestrator.py
-cd ../AblationStudy && python ARTS_ablation_study.py
-cd ../Sensitivity && python run_phase4_plots_sensitivity.py
+(cd ARTS/AblationStudy && python ARTS_ablation_study.py)
+```
+
+Use the `full` configuration in `ablation_summary_<RUN_TAG>.csv` for the main results. The driver reuses the reference encoder when available for seed 42 and evaluates seeds 7 and 43 as well. For each scenario, report the mean and population standard deviation across the three runs. For `no_contrastive`, use the first three individual results (42, 43, 44) from the ten runs, since the default summary aggregates all ten. Augmentation workers use process IDs and operating-system randomness, so repeated training can yield slightly different scores.
+
+### Other analyses
+
+Run each command independently from the repository root.
+
+```bash
+(cd ARTS/TemperatureAnalysis && python TemperatureOrchestrator.py)
+(cd ARTS/DecisionAnalysis && python DecisionOrchestrator.py)
+(cd ARTS/Sensitivity && python run_phase4_plots_sensitivity.py)
 ```
 
 ### Baseline effectiveness check
 
-Baselines consume the splits exported by ARTS. By default they read `ARTS/Data_zerolabel_mix0.5_ms7_scgmm2_mean` relative to the repository root; override it with `ARTS_SPLITS_DIR` (or `-s/--splits_dir` for LUCID).
+Baselines consume the splits exported by ARTS. By default they read `ARTS/Data_zerolabel_mix0.5_ms7_scgmm2_mean` relative to the repository root; override it with `ARTS_SPLITS_DIR`.
 
 ```bash
 python BaselinesEffectivenessCheck/Barradas/C-BEHAV.py
 python BaselinesEffectivenessCheck/Barradas/C-CERT.py
-
-python BaselinesEffectivenessCheck/Lucid/lucid_cnn.py --train --train_mode augmented --aug_malicious_ratio 0.5
-python BaselinesEffectivenessCheck/Lucid/lucid_cnn.py -r -m ./output/20t-3n-<run-tag>-LUCID.h5
 ```
 
 See [Baselines](Documentation/Baselines.md) for feature definitions, adapted training protocols and output files.

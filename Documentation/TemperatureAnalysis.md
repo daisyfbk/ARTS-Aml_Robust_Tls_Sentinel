@@ -1,12 +1,6 @@
 # Temperature analysis
 
-The label-free temperature check lives in `ARTS/TemperatureAnalysis/` and is
-described in that folder's [README](../ARTS/TemperatureAnalysis/README.md). It
-supersedes the obsolete optimum search kept in `ARTS/TemperatureAnalysis/OldScripts/`:
-no argmax ranking, refinement phase or significance test. The benign/malicious
-decision is taken by a 2-component GMM scorer on frozen embeddings with a
-label-free benign-region quantile threshold; temperature selection itself uses no
-labels, F1 or AUC.
+The orchestrator selects the temperature with the highest mean contrastive ratio on unlabelled validation flows. It trains one encoder per candidate (0.01, 0.02, 0.15, 3 and 10). In the paper, **τ = 0.15** achieved the highest ratio (0.7205), followed by τ = 0.02 (0.7107). Selection uses neither F1 nor ROC-AUC.
 
 | File | Description |
 |---|---|
@@ -28,10 +22,7 @@ python TemperatureOrchestrator.py
 ratio = s(x,x') / (mean_y s(x,y) + mean_y s(x',y)),   s = (1+cos)/2
 ```
 
-`x'` is the augmented view of `x`; `y` are the other flows in the same 256-flow
-batch (diagonal masked). The flows are the validation pools with labels discarded,
-shuffled with seed `12345`; the embeddings are L2-normalized encoder outputs.
-Higher is better.
+`x` and `x'` are L2-normalized encoder embeddings of a flow and its augmented view. Each mean includes both views of the other 255 flows in the batch (510 negatives). The evaluator shuffles the validation flows with seed 12345 and averages the per-flow ratios over complete batches. With 12,000 validation flows, 46 batches of 256 contribute 11,776 ratios. The remaining 224 flows are excluded only from this calculation.
 
 ## Driver behaviour
 
