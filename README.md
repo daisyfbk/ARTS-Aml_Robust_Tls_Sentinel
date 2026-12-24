@@ -161,7 +161,7 @@ Analysis-specific notes: [temperature README](ARTS/TemperatureAnalysis/README.md
 
 If you use ARTS's code for scientific research, please cite the related paper:
 
-E. Ziviani, S. Manfredi, R. Germenia, and R. Doriguzzi-Corin, "Beyond the Handshake: C2 Detection in TLS 1.3," 2026.
+E. Ziviani, S. Manfredi, R. Germenia, and R. Doriguzzi-Corin, "Beyond the Handshake: C2 Detection in TLS 1.3," eprint arXiv: 2612.39344 (2026).
 
 When using the processed datasets, also preserve the citations listed in [Dataset scripts](Documentation/DatasetScripts.md).
 
